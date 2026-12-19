@@ -98,8 +98,10 @@
   # Restart the client if it crashes or is quit
   systemd.services."cage-tty1".serviceConfig.Restart = "always";
   # The kiosk owns tty1. Without this, `nixos-rebuild switch` starts the login
-  # prompt there, which stops the kiosk (the two conflict).
+  # prompt there (as getty@tty1, or as autovt@tty1 via logind), which stops the
+  # kiosk: the two conflict.
   systemd.services."getty@tty1".enable = false;
+  systemd.services."autovt@tty1".enable = false;
 
   hardware.graphics.enable = true;
   fonts.enableDefaultPackages = true; # GPUI renders text with fontconfig fonts
