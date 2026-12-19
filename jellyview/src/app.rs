@@ -54,6 +54,8 @@ const LOGO_FETCH: ImageSize = ImageSize::Fit {
     width: 900,
     height: 180,
 };
+/// The play button on a hovered card.
+const CARD_PLAY: f32 = 56.;
 /// Shown height of title logos.
 const LOGO_HEIGHT: f32 = 120.;
 const TILE_FETCH: ImageSize = ImageSize::Height(108);
@@ -1858,7 +1860,8 @@ impl JellyView {
             .unwrap_or_default()
             .into();
         // The listeners share the list instead of each cloning the item.
-        let (click_items, hover_items) = (items.clone(), items.clone());
+        let (click_items, hover_items, play_items) = (items.clone(), items.clone(), items.clone());
+        let playable = item.is_playable();
 
         div()
             .id(ElementId::Name(format!("card-{}", item.id).into()))
@@ -1931,6 +1934,39 @@ impl JellyView {
                                 .items_center()
                                 .justify_center()
                                 .child(ui::icon(Icon::Check, 16., ON_ACCENT)),
+                        )
+                    })
+                    // Shown while the mouse is over the card: plays (or resumes)
+                    // straight away; the rest of the card opens the item.
+                    .when(playable, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .invisible()
+                                .group_hover("card", |s| s.visible())
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("card-play-{}", item.id).into(),
+                                        ))
+                                        .size(px(CARD_PLAY))
+                                        .rounded_full()
+                                        .bg(rgb(ACCENT))
+                                        .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(ui::icon(Icon::Play, CARD_PLAY * 0.45, ON_ACCENT))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            let item = play_items[ix].clone();
+                                            this.play(&item, false, window, cx);
+                                        })),
+                                ),
                         )
                     })
                     .when_some(item.progress(), |this, progress| {
