@@ -129,6 +129,10 @@
   environment.systemPackages = [pkgs.jellyview pkgs.mpv-rpi pkgs.libcec pkgs.v4l-utils];
   services.udev.extraRules = ''
     KERNEL=="cec[0-9]*", GROUP="video", MODE="0660"
+    # The kernel also turns the TV remote's buttons into key presses on a
+    # keyboard named vc4-hdmi-0/1. Jellyview reads CEC itself, so hide that
+    # keyboard from the compositor, or every button counts twice.
+    ACTION=="add|change", SUBSYSTEM=="input", ATTRS{name}=="vc4-hdmi-[01]", ENV{LIBINPUT_IGNORE_DEVICE}="1"
   '';
 
   # --- Network & admin ---
