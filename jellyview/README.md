@@ -46,6 +46,8 @@ The session token is stored in `~/.config/jellyview/session.json` (on macOS, `~/
 
 Playback opens the item in `mpv` and resumes from your last position. mpv opens borderless and fullscreen, on a black screen from the first frame (on macOS, without the Spaces animation). Jellyview shows a "Now playing" screen with a Stop button while mpv runs.
 
+mpv's own on-screen controller is replaced by Jellyview's (`src/mpv/jellyview-osc.lua`), drawn in Jellyview's colours: title and episode, a seek bar with chapter marks, elapsed and remaining time, and when the item will end. It has no buttons; it appears on its own whenever you seek, pause, the video buffers or the mouse moves, and fades out after a few seconds. It stays up while paused or buffering.
+
 In the player, Esc, Backspace, Q or the mouse back button quit straight back to Jellyview, and Enter pauses. mpv's other default keys still work. Jellyview reports progress to Jellyfin every 10 seconds and on stop, so "Continue watching", resume points and watched marks stay in sync with other clients. When you return, Jellyview comes back to the front and refreshes the page.
 
 Jellyview always asks the server for the original file and never for a transcode, so all decoding

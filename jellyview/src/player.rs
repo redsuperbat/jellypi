@@ -68,7 +68,6 @@ fn mpv_args(command: &mut Command, item: &Item, from_start: bool, caps: &DecodeC
         "--keep-open=no",
         "--cursor-autohide=1000",
         "--osd-duration=2500",
-        "--osd-playing-msg=${media-title}",
         // One status line per update that we parse for the resume position.
         &format!("--term-status-msg={STATUS_PREFIX}${{=time-pos}} ${{=pause}}"),
     ]);
@@ -78,6 +77,19 @@ fn mpv_args(command: &mut Command, item: &Item, from_start: bool, caps: &DecodeC
     }
     if let Some(conf) = config::mpv_input_conf() {
         command.arg(format!("--input-conf={}", conf.display()));
+    }
+    // Jellyview's own controller replaces mpv's OSC and seek bar. It shows the
+    // title on start, so mpv's "playing" message is left off too.
+    if let Some(script) = config::mpv_osc_script() {
+        command.args(["--osc=no", "--osd-bar=no"]);
+        command.arg(format!("--script={}", script.display()));
+        // `-append` takes the value verbatim, so commas in titles are fine.
+        command.arg(format!("--script-opts-append=jellyview-title={}", item.name));
+        if let Some(subtitle) = item.subtitle() {
+            command.arg(format!("--script-opts-append=jellyview-subtitle={subtitle}"));
+        }
+    } else {
+        command.arg("--osd-playing-msg=${media-title}");
     }
     // Lets Jellyview drive mpv from the TV remote (see `send_command`).
     if cfg!(unix) {

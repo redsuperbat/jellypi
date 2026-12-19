@@ -72,8 +72,19 @@ MBTN_BACK quit
 ENTER cycle pause
 MBTN_LEFT_DBL ignore
 ";
-    let path = config_dir().join("mpv-input.conf");
+    write_config_file("mpv-input.conf", BINDINGS)
+}
+
+/// Jellyview's on-screen controller for mpv, which replaces mpv's own OSC.
+pub fn mpv_osc_script() -> Option<PathBuf> {
+    const SCRIPT: &str = include_str!("mpv/jellyview-osc.lua");
+    write_config_file("jellyview-osc.lua", SCRIPT)
+}
+
+/// Writes a file Jellyview owns into its config directory, replacing what is there.
+fn write_config_file(name: &str, contents: &str) -> Option<PathBuf> {
+    let path = config_dir().join(name);
     std::fs::create_dir_all(config_dir()).ok()?;
-    std::fs::write(&path, BINDINGS).ok()?;
+    std::fs::write(&path, contents).ok()?;
     Some(path)
 }
