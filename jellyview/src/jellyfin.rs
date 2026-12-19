@@ -61,6 +61,8 @@ pub struct Item {
     pub parent_thumb_image_tag: Option<String>,
     pub genres: Vec<String>,
     pub user_data: Option<UserData>,
+    /// Requested with ITEM_FIELDS; None when a call didn't ask for it.
+    pub child_count: Option<i32>,
     /// Only filled by [`Client::media_streams`].
     pub media_streams: Vec<MediaStream>,
 }
@@ -326,7 +328,7 @@ pub struct PlaybackReport {
 }
 
 /// Fields requested for every item listing.
-const ITEM_FIELDS: &str = "Overview,Genres,PrimaryImageAspectRatio,MediaSourceCount";
+const ITEM_FIELDS: &str = "Overview,Genres,PrimaryImageAspectRatio,MediaSourceCount,ChildCount";
 /// Artwork requested for every item listing (one of each).
 const IMAGE_TYPES: &str = "Primary,Backdrop,Logo,Thumb";
 
@@ -354,6 +356,14 @@ fn auth_header(device_id: &str, token: Option<&str>) -> String {
         header.push_str(&format!(r#", Token="{token}""#));
     }
     header
+}
+
+/// Drops plain folders the server found nothing playable in (e.g. a movie
+/// folder whose video was deleted or is still an archive): opening one would
+/// only show an empty page.
+fn without_empty_folders(mut items: Vec<Item>) -> Vec<Item> {
+    items.retain(|item| !(item.kind == "Folder" && item.child_count == Some(0)));
+    items
 }
 
 /// Subtitle search and download errors, worded for the TV.
@@ -433,7 +443,7 @@ impl Client {
             .call()
             .with_context(|| format!("GET {path} failed"))?;
         let body: ItemsResponse = response.body_mut().read_json()?;
-        Ok(body.items)
+        Ok(without_empty_folders(body.items))
     }
 
     /// Like `get_items`, for endpoints that return a bare JSON array.
@@ -449,7 +459,7 @@ impl Client {
         let mut response = request
             .call()
             .with_context(|| format!("GET {path} failed"))?;
-        Ok(response.body_mut().read_json()?)
+        Ok(without_empty_folders(response.body_mut().read_json()?))
     }
 
     /// The next unwatched episode of each series in progress.
@@ -732,4 +742,41 @@ pub fn is_unauthorized(err: &anyhow::Error) -> bool {
             Some(ureq::Error::StatusCode(401))
         )
     })
+}
+
+#[cfg(test)]
+mod empty_folder_tests {
+    use super::{Item, without_empty_folders};
+
+    fn item(kind: &str, child_count: Option<i32>) -> Item {
+        Item {
+            kind: kind.into(),
+            child_count,
+            ..Item::default()
+        }
+    }
+
+    #[test]
+    fn hides_only_known_empty_plain_folders() {
+        let kept = without_empty_folders(vec![
+            item("Folder", Some(0)),
+            item("Folder", Some(2)),
+            item("Folder", None),
+            item("Series", Some(0)),
+            item("Movie", None),
+        ]);
+        let kinds: Vec<_> = kept
+            .iter()
+            .map(|i| (i.kind.as_str(), i.child_count))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("Folder", Some(2)),
+                ("Folder", None),
+                ("Series", Some(0)),
+                ("Movie", None)
+            ]
+        );
+    }
 }
