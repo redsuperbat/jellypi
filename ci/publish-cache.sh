@@ -81,5 +81,6 @@ comm -23 <(grep '\.narinfo$' "$work/assets") "$work/keep" | while read -r narinf
   nar=$(gh release download "$tag" --pattern "$narinfo" --output - < /dev/null | sed -n 's/^URL: //p')
   echo "Deleting $narinfo"
   gh release delete-asset "$tag" "$narinfo" --yes < /dev/null
-  if [ -n "$nar" ]; then gh release delete-asset "$tag" "$nar" --yes < /dev/null; fi
+  # Another narinfo may have shared this NAR and deleted it already.
+  if [ -n "$nar" ]; then gh release delete-asset "$tag" "$nar" --yes < /dev/null || true; fi
 done

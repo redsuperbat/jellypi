@@ -16,13 +16,14 @@ are decoded on the CPU, which manages 1080p at best. Check what was detected wit
 
 ## Install
 
-1. Get an SD card image: download
+1. Download
    [`jellypi.img.zst`](https://github.com/redsuperbat/jellypi/releases/download/sd-image/jellypi.img.zst),
-   which CI builds from `main`, or put your own SSH public key in `users.users.admin` in
-   `configuration.nix` and build it yourself with `nix build .#sdImage` (needs an aarch64-linux
-   builder).
-2. Flash it with Raspberry Pi Imager and boot the Pi on Ethernet. It shows up as `jellypi.local`.
-3. On the TV, with a keyboard, enter the server URL, username and password.
+   which CI builds from `main` (or build it with `nix build .#sdImage` on an aarch64-linux
+   builder), and flash it with Raspberry Pi Imager.
+2. Optional, for SSH: plug the card back into your computer, open the `FIRMWARE` drive and add
+   your public key (e.g. `~/.ssh/id_ed25519.pub`) to `authorized_keys`. It lets you log in as
+   `admin@jellypi.local`; the image itself trusts no keys.
+3. Boot the Pi on Ethernet and, on the TV, enter the server URL, username and password.
 
 ## Update
 

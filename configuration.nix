@@ -206,14 +206,33 @@
     };
   };
 
+  # The SSH keys aren't in this config (the SD image is public): sshd reads them
+  # for admin from authorized_keys on the FIRMWARE partition, which shows up as
+  # a drive when the card is plugged into a computer. Edits apply at next login.
   users.users.admin = {
     isNormalUser = true;
     extraGroups = ["wheel" "networkmanager"];
-    openssh.authorizedKeys.keys = [
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEECNLPP3T+IAXl/TKrcgmJj3z91KhqwVfICPqntEBZJ"
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxAEttPxZCweg+8fc3qj2cyKEYufoFz/J5rD9zBiFFI"
-    ];
   };
+  users.allowNoPasswordLogin = true; # NixOS can't see the keys on FIRMWARE
+  services.openssh.authorizedKeysCommand = "/etc/ssh/jellypi-authorized-keys %u";
+  # A real file, not a store symlink: sshd refuses commands under the
+  # group-writable /nix/store.
+  environment.etc."ssh/jellypi-authorized-keys" = {
+    mode = "0555";
+    text = ''
+      #!${pkgs.bash}/bin/bash
+      # Runs as nobody; the FAT partition is world-readable. Strips Windows line ends.
+      [ "$1" = admin ] && [ -r /boot/firmware/authorized_keys ] &&
+        ${pkgs.coreutils}/bin/tr -d '\r' < /boot/firmware/authorized_keys
+      exit 0
+    '';
+  };
+  sdImage.populateFirmwareCommands = lib.mkAfter ("\n" + ''
+    cat > ./firmware/authorized_keys <<'KEYS'
+    # SSH public keys allowed to log in as admin@jellypi.local, one per line,
+    # e.g. the contents of ~/.ssh/id_ed25519.pub. Lines starting with # are ignored.
+    KEYS
+  '');
   security.sudo.wheelNeedsPassword = false;
 
   # No passwords anywhere: tv is auto-logged in by cage, admin is SSH-key only.
