@@ -9,7 +9,9 @@
   # The base SD image enables ZFS; not needed here and slows builds
   boot.supportedFilesystems.zfs = lib.mkForce false;
 
-  # --- Kiosk: boot straight into Jellyfin Desktop, nothing else ---
+  # --- Kiosk: boot straight into a Jellyfin client, nothing else ---
+  # Fladder's video player links the unfree MDK SDK.
+  nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) ["mdk-sdk"];
   users.users.tv = {
     isNormalUser = true;
     extraGroups = ["video" "audio" "input"];
@@ -18,18 +20,26 @@
   services.cage = {
     enable = true;
     user = "tv";
-    program = "${lib.getExe pkgs.jellyfin-desktop} --tv --fullscreen";
+    # Alternatives: "${lib.getExe pkgs.jellyfin-desktop} --tv --fullscreen" (official
+    # web UI, built-in CEC remote support, but CPU-heavy on a Pi 4)
+    program = lib.getExe pkgs.fladder;
   };
   # Restart the client if it crashes or is quit
   systemd.services."cage-tty1".serviceConfig.Restart = "always";
 
   hardware.graphics.enable = true;
 
-  # HDMI audio
+  # HDMI audio. Drop the 3.5 mm jack driver, otherwise WirePlumber picks it as
+  # the default sink over HDMI. Full volume: the TV remote controls loudness.
+  boot.blacklistedKernelModules = ["snd_bcm2835"];
+  security.rtkit.enable = true; # realtime priority for PipeWire, fewer dropouts
   services.pipewire = {
     enable = true;
     alsa.enable = true;
     pulse.enable = true;
+    wireplumber.extraConfig."51-jellypi-volume" = {
+      "wireplumber.settings"."device.routes.default-sink-volume" = 1.0;
+    };
   };
 
   # --- TV remote over HDMI-CEC ---
