@@ -104,6 +104,10 @@
       WLR_SCENE_DISABLE_DIRECT_SCANOUT = "1";
     };
   };
+  # Start Jellyview once the network is up (or NetworkManager gives up), or
+  # right after boot it can't resolve the server and shows an error.
+  systemd.services."cage-tty1".wants = ["network-online.target"];
+  systemd.services."cage-tty1".after = ["network-online.target"];
   # Restart the client if it crashes or is quit
   systemd.services."cage-tty1".serviceConfig = {
     Restart = "always";
