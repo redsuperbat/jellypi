@@ -10,4 +10,5 @@ nix run nixpkgs#nixos-rebuild -- $action \
     --flake (dirname (status filename))#jellypi \
     --target-host $host \
     --build-host $host \
-    --sudo
+    --sudo \
+    --accept-flake-config # use the caches in flake.nix without asking
