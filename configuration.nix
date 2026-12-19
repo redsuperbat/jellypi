@@ -23,11 +23,13 @@
     };
   };
 
-  # Contiguous memory for the decoders and display: 4K HEVC needs hundreds of MB.
-  # Set on the command line, not with the overlay's cma-512 parameter: that one is
-  # limited to the lowest 768 MB, where U-Boot's kernel, initrd and device tree
-  # leave no 512 MB gap, so the kernel falls back to 32 MB and HEVC fails.
-  boot.kernelParams = ["cma=512M"];
+  # Contiguous memory (CMA) for the decoders and display buffers. The overlay's
+  # cma-512 doesn't fit: under U-Boot the initrd and device tree sit just below
+  # 512 MB and the firmware's GPU memory at the top of the 1 GB DMA zone, which
+  # leaves free gaps of about 450 and 436 MB, and the kernel then falls back to a
+  # 32 MB pool (too small for HEVC and GPUI). 400 MB fits the upper gap and is
+  # enough for 4K HEVC decode buffers plus 1080p display buffers.
+  boot.kernelParams = ["cma=400M"];
 
   # Install only the Pi 4's firmware files. The full set for every Pi model does
   # not fit the 30 MB FIRMWARE partition of SD cards flashed from the old image.
