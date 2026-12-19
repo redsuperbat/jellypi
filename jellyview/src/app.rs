@@ -10,10 +10,12 @@ use anyhow::anyhow;
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    ObjectFit, SharedString, Subscription, Window, actions, div, img, prelude::*, px, relative,
-    rgb, rgba, uniform_list,
+    KeyDownEvent, ObjectFit, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, Window, actions, div, img, prelude::*, px, relative, rgb, rgba,
+    uniform_list,
 };
 
+use crate::cec::{self, RemoteKey};
 use crate::config;
 use crate::hwdec;
 use crate::image_cache::lru_image_cache;
@@ -71,6 +73,9 @@ struct Page {
     id: usize,
     kind: PageKind,
     items: Loadable<Arc<Vec<Item>>>,
+    /// The remote's highlight: index into the page's targets (see `nav_rows`).
+    selected: usize,
+    scroll: UniformListScrollHandle,
 }
 
 impl Page {
@@ -116,7 +121,22 @@ pub struct JellyView {
     toast: Option<(SharedString, bool)>,
     toast_generation: usize,
     now_playing: Option<NowPlaying>,
+
+    /// Show the remote's highlight; set by the first arrow key.
+    remote_active: bool,
+    home_selected: usize,
+    home_scroll: ScrollHandle,
+    resume_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A direction the remote's highlight moves in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 impl JellyView {
@@ -171,9 +191,14 @@ impl JellyView {
             toast: None,
             toast_generation: 0,
             now_playing: None,
+            remote_active: false,
+            home_selected: 0,
+            home_scroll: ScrollHandle::new(),
+            resume_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         Self::check_hardware_decoding(cx);
+        Self::listen_to_tv_remote(window, cx);
 
         if let Some(session) = saved {
             this.client = Some(Client::new(session));
@@ -330,7 +355,13 @@ impl JellyView {
         } else {
             Loadable::Loaded(Arc::new(Vec::new()))
         };
-        self.stack.push(Page { id, kind, items });
+        self.stack.push(Page {
+            id,
+            kind,
+            items,
+            selected: 0,
+            scroll: UniformListScrollHandle::new(),
+        });
         if let Some(fetch) = fetch {
             self.load_page(id, fetch, cx);
         }
@@ -434,6 +465,235 @@ impl JellyView {
             }
         }
         cx.notify();
+    }
+
+    // -------------------------------------------------------------- remote
+
+    /// Feeds TV remote buttons (HDMI-CEC) into `on_remote`.
+    fn listen_to_tv_remote(window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut keys) = cec::spawn() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(key) = keys.next().await {
+                let alive = this
+                    .update_in(cx, |this, window, cx| this.on_remote(key, window, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Arrow keys and Enter on a keyboard work like the remote.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt || modifiers.shift {
+            return;
+        }
+        let key = match event.keystroke.key.as_str() {
+            "up" => RemoteKey::Up,
+            "down" => RemoteKey::Down,
+            "left" => RemoteKey::Left,
+            "right" => RemoteKey::Right,
+            "enter" => RemoteKey::Select,
+            _ => return,
+        };
+        if self.client.is_some() && self.now_playing.is_none() {
+            self.on_remote(key, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_remote(&mut self, key: RemoteKey, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!("remote: {key:?}");
+        if self.now_playing.is_some() {
+            self.control_player(key, cx);
+            return;
+        }
+        if self.client.is_none() {
+            return; // signing in needs a keyboard
+        }
+        let direction = match key {
+            RemoteKey::Up => Some(Direction::Up),
+            RemoteKey::Down => Some(Direction::Down),
+            RemoteKey::Left => Some(Direction::Left),
+            RemoteKey::Right => Some(Direction::Right),
+            _ => None,
+        };
+        match key {
+            RemoteKey::Back | RemoteKey::Stop => self.go_back(&Back, window, cx),
+            RemoteKey::Home => self.go_home(window, cx),
+            RemoteKey::Select | RemoteKey::Play | RemoteKey::PlayPause => {
+                if self.remote_active {
+                    self.activate_selected(window, cx);
+                } else {
+                    self.show_highlight(window, cx);
+                }
+            }
+            _ => {}
+        }
+        if let Some(direction) = direction {
+            if self.remote_active {
+                self.move_selection(direction, window, cx);
+            } else {
+                // The first press only shows where the highlight is.
+                self.show_highlight(window, cx);
+            }
+        }
+    }
+
+    fn show_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote_active = true;
+        window.focus(&self.focus_handle, cx);
+        let selected = self.selected();
+        self.select(selected, window, cx);
+    }
+
+    /// While mpv plays, the remote controls it over mpv's IPC socket.
+    fn control_player(&mut self, key: RemoteKey, cx: &mut Context<Self>) {
+        let command: &[&str] = match key {
+            RemoteKey::Select | RemoteKey::PlayPause => &["cycle", "pause"],
+            RemoteKey::Play => &["set", "pause", "no"],
+            RemoteKey::Pause => &["set", "pause", "yes"],
+            RemoteKey::Left | RemoteKey::Rewind => &["seek", "-10"],
+            RemoteKey::Right | RemoteKey::FastForward => &["seek", "30"],
+            RemoteKey::Up => &["seek", "60"],
+            RemoteKey::Down => &["seek", "-60"],
+            RemoteKey::Back | RemoteKey::Stop | RemoteKey::Home => {
+                self.stop_playback(cx);
+                return;
+            }
+        };
+        if let Err(err) = player::send_command(command) {
+            log::warn!("could not send {command:?} to mpv: {err}");
+        }
+    }
+
+    /// The selectable targets on the current screen, as row lengths in reading
+    /// order. A target's index counts across rows.
+    fn nav_rows(&self, window: &Window) -> Vec<usize> {
+        let width = window.viewport_size().width.as_f32();
+        match self.stack.last() {
+            None => {
+                let mut rows = Vec::new();
+                if let Loadable::Loaded(resume) = &self.resume
+                    && !resume.is_empty()
+                {
+                    rows.push(resume.len());
+                }
+                if let Loadable::Loaded(views) = &self.views {
+                    rows.extend(grid_rows(views.len(), grid_columns(views, width)));
+                }
+                rows
+            }
+            Some(Page {
+                kind: PageKind::Detail(item),
+                ..
+            }) => {
+                if !item.is_playable() {
+                    Vec::new()
+                } else if item.resume_position_ticks() / TICKS_PER_SECOND > 0 {
+                    vec![2] // Resume, Play from start
+                } else {
+                    vec![1]
+                }
+            }
+            Some(page) => match &page.items {
+                Loadable::Loaded(items) => {
+                    grid_rows(items.len(), grid_columns(items, width)).collect()
+                }
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    fn selected(&self) -> usize {
+        match self.stack.last() {
+            None => self.home_selected,
+            Some(page) => page.selected,
+        }
+    }
+
+    fn move_selection(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.nav_rows(window);
+        let next = step(&rows, self.selected(), direction);
+        self.select(next, window, cx);
+    }
+
+    /// Highlights target `index` (clamped to the screen) and scrolls it into view.
+    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.nav_rows(window);
+        let total: usize = rows.iter().sum();
+        let index = index.min(total.saturating_sub(1));
+        let row = row_of(&rows, index).map_or(0, |(row, _)| row);
+        match self.stack.last_mut() {
+            None => {
+                self.home_selected = index;
+                // Children of the home page: [title, resume row, title, libraries],
+                // or [title, libraries] when there is nothing to resume.
+                let resume_len = self.resume_len();
+                if index < resume_len {
+                    self.home_scroll.scroll_to_item(0);
+                    self.resume_scroll.scroll_to_item(index);
+                } else {
+                    self.home_scroll
+                        .scroll_to_item(if resume_len > 0 { 3 } else { 1 });
+                }
+            }
+            Some(page) => {
+                page.selected = index;
+                page.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
+        cx.notify();
+    }
+
+    fn resume_len(&self) -> usize {
+        match &self.resume {
+            Loadable::Loaded(items) => items.len(),
+            _ => 0,
+        }
+    }
+
+    fn activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.selected();
+        let target = match self.stack.last() {
+            None => {
+                let resume_len = self.resume_len();
+                match (&self.resume, &self.views) {
+                    (Loadable::Loaded(resume), _) if index < resume_len => {
+                        resume.get(index).cloned()
+                    }
+                    (_, Loadable::Loaded(views)) => views.get(index - resume_len).cloned(),
+                    _ => None,
+                }
+            }
+            Some(Page {
+                kind: PageKind::Detail(item),
+                ..
+            }) => {
+                if item.is_playable() {
+                    let item = item.clone();
+                    self.play(&item, index == 1, window, cx);
+                }
+                return;
+            }
+            Some(page) => match &page.items {
+                Loadable::Loaded(items) => items.get(index).cloned(),
+                _ => None,
+            },
+        };
+        if let Some(item) = target {
+            self.open(item, window, cx);
+        }
     }
 
     // -------------------------------------------------------------- images
@@ -592,6 +852,9 @@ impl JellyView {
         let Some(pid) = self.now_playing.as_ref().and_then(|np| np.pid) else {
             return;
         };
+        if player::send_command(&["quit"]).is_ok() {
+            return;
+        }
         // mpv saves nothing on SIGTERM that we need; the player thread reports the
         // last known position when the process exits.
         if let Err(err) = std::process::Command::new("kill")
@@ -635,7 +898,7 @@ impl JellyView {
                     .mt_4()
                     .text_sm()
                     .text_color(rgb(TEXT_DIM))
-                    .child("Press Esc or Q in the player to come back here."),
+                    .child("Press Back on the remote, or Esc in the player, to come back here."),
             )
             .child(
                 button("stop-playback", "Stop playback", false)
@@ -801,7 +1064,7 @@ impl JellyView {
             )
     }
 
-    fn render_card(&mut self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+    fn render_card(&mut self, item: &Item, selected: bool, cx: &mut Context<Self>) -> AnyElement {
         let wide = item.is_wide();
         let (w, h) = if wide {
             (WIDE_W, WIDE_H)
@@ -838,7 +1101,11 @@ impl JellyView {
                     .overflow_hidden()
                     .bg(rgb(CARD_BG))
                     .border_2()
-                    .border_color(rgba(0x00000000))
+                    .border_color(if selected {
+                        rgb(TEXT)
+                    } else {
+                        rgba(0x00000000)
+                    })
                     .group_hover("card", |s| s.border_color(rgb(ACCENT)))
                     .child(match image {
                         Some(path) => img(path)
@@ -889,6 +1156,7 @@ impl JellyView {
                 div()
                     .text_sm()
                     .text_color(rgb(TEXT))
+                    .when(selected, |this| this.font_weight(FontWeight::BOLD))
                     .truncate()
                     .child(item.name.clone()),
             )
@@ -905,22 +1173,27 @@ impl JellyView {
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let views = match &self.views {
-            Loadable::Loading => status("Loading libraries…").into_any_element(),
-            Loadable::Failed(err) => error_status(err.clone()).into_any_element(),
-            Loadable::Loaded(views) if views.is_empty() => {
-                status("No libraries are shared with this user.").into_any_element()
-            }
-            Loadable::Loaded(views) => {
-                let views = views.clone();
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(GRID_GAP))
-                    .children(views.iter().map(|v| self.render_card(v, cx)))
-                    .into_any_element()
-            }
-        };
+        let selected = self.remote_active.then_some(self.home_selected);
+        let resume_len = self.resume_len();
+        let views =
+            match &self.views {
+                Loadable::Loading => status("Loading libraries…").into_any_element(),
+                Loadable::Failed(err) => error_status(err.clone()).into_any_element(),
+                Loadable::Loaded(views) if views.is_empty() => {
+                    status("No libraries are shared with this user.").into_any_element()
+                }
+                Loadable::Loaded(views) => {
+                    let views = views.clone();
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(GRID_GAP))
+                        .children(views.iter().enumerate().map(|(i, v)| {
+                            self.render_card(v, selected == Some(resume_len + i), cx)
+                        }))
+                        .into_any_element()
+                }
+            };
         let resume = match &self.resume {
             Loadable::Loaded(items) if !items.is_empty() => {
                 let items = items.clone();
@@ -928,10 +1201,16 @@ impl JellyView {
                     div()
                         .id("resume-row")
                         .overflow_x_scroll()
+                        .track_scroll(&self.resume_scroll)
                         .flex()
                         .gap(px(GRID_GAP))
                         .pb_2()
-                        .children(items.iter().map(|i| self.render_card(i, cx))),
+                        .children(
+                            items
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, i)| self.render_card(i, selected == Some(ix), cx)),
+                        ),
                 )
             }
             _ => None,
@@ -941,6 +1220,7 @@ impl JellyView {
             .id("home")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.home_scroll)
             .p(px(PAGE_PAD))
             .flex()
             .flex_col()
@@ -957,6 +1237,8 @@ impl JellyView {
         &mut self,
         page_id: usize,
         items: Arc<Vec<Item>>,
+        selected: Option<usize>,
+        scroll: UniformListScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -966,14 +1248,7 @@ impl JellyView {
                 .child(status("Nothing here."))
                 .into_any_element();
         }
-        // Size columns for the widest card shape present on the page.
-        let card_w = if items.iter().any(Item::is_wide) {
-            WIDE_W
-        } else {
-            POSTER_W
-        };
-        let available = window.viewport_size().width.as_f32() - 2. * PAGE_PAD;
-        let columns = (((available + GRID_GAP) / (card_w + GRID_GAP)).floor() as usize).max(1);
+        let columns = grid_columns(&items, window.viewport_size().width.as_f32());
         let rows = items.len().div_ceil(columns);
 
         uniform_list(
@@ -990,11 +1265,16 @@ impl JellyView {
                             .pb(px(GRID_GAP + 8.))
                             .flex()
                             .gap(px(GRID_GAP))
-                            .children(items[start..end].iter().map(|i| this.render_card(i, cx)))
+                            .children(
+                                (start..end).map(|ix| {
+                                    this.render_card(&items[ix], selected == Some(ix), cx)
+                                }),
+                            )
                     })
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&scroll)
         .size_full()
         .into_any_element()
     }
@@ -1024,6 +1304,11 @@ impl JellyView {
 
         let play_item = item.clone();
         let restart_item = item.clone();
+        let selected = self
+            .stack
+            .last()
+            .filter(|_| self.remote_active)
+            .map(|page| page.selected);
 
         div()
             .id("detail")
@@ -1086,6 +1371,7 @@ impl JellyView {
                                         },
                                         true,
                                     )
+                                    .when(selected == Some(0), |b| b.border_color(rgb(TEXT)))
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             this.play(&play_item, false, window, cx)
@@ -1094,11 +1380,13 @@ impl JellyView {
                                 )
                                 .when(resume_secs > 0, |this| {
                                     this.child(
-                                        button("restart", "Play from start", false).on_click(
-                                            cx.listener(move |this, _, window, cx| {
+                                        button("restart", "Play from start", false)
+                                            .when(selected == Some(1), |b| {
+                                                b.border_color(rgb(TEXT))
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.play(&restart_item, true, window, cx)
-                                            }),
-                                        ),
+                                            })),
                                     )
                                 }),
                         )
@@ -1136,7 +1424,9 @@ impl JellyView {
                 .into_any_element(),
             Loadable::Loaded(items) => {
                 let items = items.clone();
-                self.render_grid(page_id, items, window, cx)
+                let selected = self.remote_active.then_some(page.selected);
+                let scroll = page.scroll.clone();
+                self.render_grid(page_id, items, selected, scroll, window, cx)
             }
         }
     }
@@ -1151,6 +1441,7 @@ impl Render for JellyView {
             .key_context("JellyView")
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::refresh))
+            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .relative()
             .flex()
@@ -1224,6 +1515,8 @@ fn button(
         .px_4()
         .py_2()
         .rounded_md()
+        .border_2()
+        .border_color(rgba(0x00000000))
         .bg(rgb(bg))
         .hover(move |s| s.bg(rgb(hover)))
         .cursor_pointer()
@@ -1262,5 +1555,80 @@ fn format_time(total_secs: i64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
+    }
+}
+
+/// Columns of a card grid, sized for the widest card shape present.
+fn grid_columns(items: &[Item], viewport_width: f32) -> usize {
+    let card_w = if items.iter().any(Item::is_wide) {
+        WIDE_W
+    } else {
+        POSTER_W
+    };
+    let available = viewport_width - 2. * PAGE_PAD;
+    (((available + GRID_GAP) / (card_w + GRID_GAP)).floor() as usize).max(1)
+}
+
+/// Row lengths of `count` cards laid out in `columns` columns.
+fn grid_rows(count: usize, columns: usize) -> impl Iterator<Item = usize> {
+    (0..count.div_ceil(columns)).map(move |row| columns.min(count - row * columns))
+}
+
+/// The (row, column) of target `index`.
+fn row_of(rows: &[usize], index: usize) -> Option<(usize, usize)> {
+    let mut start = 0;
+    for (row, &len) in rows.iter().enumerate() {
+        if index < start + len {
+            return Some((row, index - start));
+        }
+        start += len;
+    }
+    None
+}
+
+/// Where the highlight goes from `index` in `direction`. It stops at the edges;
+/// moving between rows keeps the column where the next row is long enough.
+fn step(rows: &[usize], index: usize, direction: Direction) -> usize {
+    let total: usize = rows.iter().sum();
+    if total == 0 {
+        return 0;
+    }
+    let index = index.min(total - 1);
+    let Some((row, col)) = row_of(rows, index) else {
+        return index;
+    };
+    let row_start = |r: usize| rows[..r].iter().sum::<usize>();
+    match direction {
+        Direction::Left if col > 0 => index - 1,
+        Direction::Right if col + 1 < rows[row] => index + 1,
+        Direction::Up if row > 0 => row_start(row - 1) + col.min(rows[row - 1] - 1),
+        Direction::Down if row + 1 < rows.len() => row_start(row + 1) + col.min(rows[row + 1] - 1),
+        _ => index,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Direction::*, grid_rows, step};
+
+    #[test]
+    fn grid_rows_fill_columns() {
+        assert_eq!(grid_rows(7, 3).collect::<Vec<_>>(), [3, 3, 1]);
+        assert_eq!(grid_rows(0, 3).count(), 0);
+    }
+
+    #[test]
+    fn highlight_moves_within_and_between_rows() {
+        // A resume row of 5, then libraries in rows of 3 and 1.
+        let rows = [5, 3, 1];
+        assert_eq!(step(&rows, 0, Left), 0);
+        assert_eq!(step(&rows, 0, Right), 1);
+        assert_eq!(step(&rows, 4, Right), 4);
+        assert_eq!(step(&rows, 4, Down), 7); // column 4 clamps to the last of 3
+        assert_eq!(step(&rows, 6, Up), 1);
+        assert_eq!(step(&rows, 7, Down), 8);
+        assert_eq!(step(&rows, 8, Down), 8);
+        assert_eq!(step(&rows, 99, Up), 5); // stale index after a reload: clamps to 8 first
+        assert_eq!(step(&[], 3, Down), 0);
     }
 }

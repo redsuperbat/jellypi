@@ -19,6 +19,9 @@ env_logger = "0.11"
 urlencoding = "2"
 futures = "0.3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 # The Nix dev shell doesn't expose Xcode's offline Metal compiler, so compile
 # GPUI's shaders at runtime on macOS.
 [target.'cfg(target_os = "macos")'.dependencies]

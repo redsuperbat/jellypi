@@ -5,6 +5,7 @@
 //! locally; the server never transcodes.
 
 mod app;
+mod cec;
 mod config;
 mod hwdec;
 mod image_cache;

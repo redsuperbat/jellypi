@@ -73,9 +73,11 @@ exit
 
 ## Open questions
 
-- **TV remote:** the kernel exposes CEC as `/dev/cec0`, but Jellyview is driven by mouse and
-  keyboard and has no remote or arrow-key navigation yet. To see what the remote sends, run
-  `cec-ctl -d /dev/cec0 --playback --monitor` over SSH.
+- **TV remote:** Jellyview registers with the TV over HDMI-CEC (`/dev/cec0`) as "Jellyview" and
+  reads the remote itself: arrows move the highlight, OK opens or plays, Back goes back, and during
+  playback OK pauses, left/right seek and Back stops. Volume stays with the TV. Not yet tested on the
+  TCL TV. Unmapped buttons are logged (`journalctl -u cage-tty1 | grep "TV remote"`); to see the raw
+  traffic, run `sudo cec-ctl -d /dev/cec0 --monitor` over SSH.
 - **Software codecs:** AV1 and VP9 are decoded on the CPU. 1080p is borderline on a Pi 4, and 4K is
   too much.
 - **Pi 5:** would need `raspberry-pi-5.base` instead of `raspberry-pi-4.base`. It has no H.264

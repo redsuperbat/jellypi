@@ -6,6 +6,7 @@
 //! fall back to software decoding in mpv.
 
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,9 @@ use crate::net;
 
 pub enum PlayEvent {
     /// The player started. `pid` lets the UI stop playback.
-    Started { pid: u32 },
+    Started {
+        pid: u32,
+    },
     /// mpv picked a video decoder. `hwdec` is None for software decoding.
     Decoder {
         codec: Option<String>,
@@ -75,6 +78,12 @@ fn mpv_args(command: &mut Command, item: &Item, from_start: bool, caps: &DecodeC
     }
     if let Some(conf) = config::mpv_input_conf() {
         command.arg(format!("--input-conf={}", conf.display()));
+    }
+    // Lets Jellyview drive mpv from the TV remote (see `send_command`).
+    if cfg!(unix) {
+        let socket = ipc_socket();
+        let _ = std::fs::remove_file(&socket);
+        command.arg(format!("--input-ipc-server={}", socket.display()));
     }
     command.arg(format!("--hwdec={}", caps.mpv_hwdec()));
     if caps.is_raspberry_pi() {
@@ -204,6 +213,29 @@ fn run(
         log::warn!("player exited with {status}");
     }
     Ok(())
+}
+
+/// mpv's JSON IPC socket for the running player.
+fn ipc_socket() -> PathBuf {
+    dirs::runtime_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("jellyview-mpv-{}.sock", std::process::id()))
+}
+
+/// Sends one command to the running mpv, e.g. `["seek", "10"]`.
+#[cfg(unix)]
+pub fn send_command(args: &[&str]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut stream = std::os::unix::net::UnixStream::connect(ipc_socket())?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    let line = serde_json::json!({ "command": args }).to_string();
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n")
+}
+
+#[cfg(not(unix))]
+pub fn send_command(_args: &[&str]) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Fire-and-forget so a slow server never stalls reading mpv's output.
