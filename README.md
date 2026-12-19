@@ -54,8 +54,18 @@ error toast if a codec with a hardware decoder is being decoded in software.
 ./deploy.fish boot     # activate on next reboot
 ```
 
-The first build on the Pi compiles mpv and Jellyview (Rust), which takes a while. The kernel and
-FFmpeg come prebuilt from the nixos-raspberrypi cache.
+Push to `main` first and let the **Build for the Pi** workflow finish (`gh run watch`). It builds
+Jellyview and mpv on GitHub's ARM runners and publishes them as a Nix binary cache in the
+[`nix-cache` release](https://github.com/redsuperbat/jellypi/releases/tag/nix-cache), signed with
+the `jellypi-github-1` key. The Pi downloads them from there; the kernel and FFmpeg come from the
+nixos-raspberrypi cache. Deploy before the workflow is done and the Pi compiles Jellyview itself,
+which takes about 35 minutes.
+
+Jellyview is built with [crane](https://crane.dev): its dependencies (GPUI and ~460 crates) are a
+separate package (`.#jellyview-deps`), so a change to Jellyview's own code only recompiles
+Jellyview. The workflow's signing key is the `NIX_SIGNING_KEY` repository secret; to replace it,
+generate a key with `nix key generate-secret`, store it there, and put the public key in
+`flake.nix`, `configuration.nix` and the workflow.
 
 ### Moving an SD card from the old mainline image
 

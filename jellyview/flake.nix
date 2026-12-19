@@ -8,6 +8,8 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Builds the dependencies separately, so they're cached.
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
@@ -16,6 +18,7 @@
       nixpkgs,
       flake-utils,
       rust-overlay,
+      crane,
     }:
     # x86_64/aarch64 Linux (incl. Raspberry Pi 4/5 on a 64-bit OS) and macOS.
     flake-utils.lib.eachSystem
@@ -44,16 +47,13 @@
             ];
           };
 
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustToolchain;
-            rustc = rustToolchain;
-          };
+          craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
 
           # mpv is the external video/audio player jellyview launches.
           player = pkgs.mpv;
 
           jellyview = pkgs.callPackage ./package.nix {
-            inherit rustPlatform;
+            inherit craneLib;
             mpv = player;
           };
         in

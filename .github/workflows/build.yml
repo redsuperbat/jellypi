@@ -1,0 +1,51 @@
+# Builds Jellyview and mpv for the Pi on a native ARM runner and publishes them
+# as a Nix binary cache in the "nix-cache" release, so deploying doesn't compile
+# them on the Pi. The Pi (configuration.nix) and the flake list this cache.
+#
+# Jellyview's dependencies are a separate package (crane), so a change to
+# Jellyview's own code downloads them from the cache instead of recompiling.
+name: Build for the Pi
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - flake.nix
+      - flake.lock
+      - configuration.nix
+      - jellyview/Cargo.*
+      - jellyview/package.nix
+      - jellyview/src/**
+      - ci/**
+      - .github/workflows/build.yml
+  workflow_dispatch:
+
+# One run at a time: runs write to the same release.
+concurrency:
+  group: nix-cache
+  cancel-in-progress: false
+
+permissions:
+  contents: write # upload release assets
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://nixos-raspberrypi.cachix.org https://github.com/${{ github.repository }}/releases/download/nix-cache
+            extra-trusted-public-keys = nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI= jellypi-github-1:ejbt6Qaupc2+1geFpfqxGb4TD0VGC5sYPpCVJZjGC0c=
+
+      - name: Build
+        run: nix build --no-link --print-build-logs .#jellyview-deps .#jellyview .#mpv-rpi
+
+      - name: Publish to the cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
+        run: ci/publish-cache.sh .#jellyview-deps .#jellyview .#mpv-rpi

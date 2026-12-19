@@ -74,13 +74,7 @@
         # mpv doesn't rebuild Jellyview.
         mpv = null;
         # GPUI needs a newer Rust than nixpkgs 26.05's (prebuilt, from rust-overlay).
-        rustPlatform = let
-          rust = final.rust-bin.stable.latest.minimal;
-        in
-          final.makeRustPlatform {
-            cargo = rust;
-            rustc = rust;
-          };
+        craneLib = final.crane.overrideToolchain (p: p.rust-bin.stable.latest.minimal);
       };
     })
   ];
@@ -197,6 +191,16 @@
   nix.settings = {
     experimental-features = ["nix-command" "flakes"];
     trusted-users = ["max"]; # allows nixos-rebuild --target-host from the Mac
+    # Prebuilt Raspberry Pi kernel and FFmpeg, and Jellyview and mpv built by
+    # GitHub Actions (.github/workflows/build.yml), so the Pi doesn't compile them.
+    extra-substituters = [
+      "https://nixos-raspberrypi.cachix.org"
+      "https://github.com/redsuperbat/jellypi/releases/download/nix-cache"
+    ];
+    extra-trusted-public-keys = [
+      "nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI="
+      "jellypi-github-1:ejbt6Qaupc2+1geFpfqxGb4TD0VGC5sYPpCVJZjGC0c="
+    ];
   };
 
   # SD cards wear out: keep logs in RAM and trim old generations
