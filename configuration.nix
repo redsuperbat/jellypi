@@ -206,23 +206,23 @@
     };
   };
 
-  users.users.max = {
+  users.users.admin = {
     isNormalUser = true;
     extraGroups = ["wheel" "networkmanager"];
     openssh.authorizedKeys.keys = [
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEECNLPP3T+IAXl/TKrcgmJj3z91KhqwVfICPqntEBZJ max.netterberg@gmail.com"
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxAEttPxZCweg+8fc3qj2cyKEYufoFz/J5rD9zBiFFI maxnetterberg@Maxs-MacBook-Pro.local"
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEECNLPP3T+IAXl/TKrcgmJj3z91KhqwVfICPqntEBZJ"
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxAEttPxZCweg+8fc3qj2cyKEYufoFz/J5rD9zBiFFI"
     ];
   };
   security.sudo.wheelNeedsPassword = false;
 
-  # No passwords anywhere: tv is auto-logged in by cage, max is SSH-key only.
+  # No passwords anywhere: tv is auto-logged in by cage, admin is SSH-key only.
   # Accounts come only from this config (drops the stock image's nixos user).
   users.mutableUsers = false;
 
   nix.settings = {
     experimental-features = ["nix-command" "flakes"];
-    trusted-users = ["max"]; # allows nixos-rebuild --target-host from the Mac
+    trusted-users = ["admin"]; # allows nixos-rebuild --target-host
     # Prebuilt Raspberry Pi kernel and FFmpeg, and Jellyview and mpv built by
     # GitHub Actions (.github/workflows/build.yml), so the Pi doesn't compile them.
     extra-substituters = [

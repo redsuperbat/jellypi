@@ -186,7 +186,7 @@ pub fn error_status(text: SharedString) -> Div {
     )
 }
 
-/// Up to two initials for an avatar: "Max Netterberg" → "MN", "tv" → "TV".
+/// Up to two initials for an avatar: "Ada Lovelace" → "AL", "tv" → "TV".
 pub fn initials(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
     let letters: String = match words.as_slice() {
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn formats() {
-        assert_eq!(initials("Max Netterberg"), "MN");
+        assert_eq!(initials("Ada Lovelace"), "AL");
         assert_eq!(initials("tv"), "TV");
         assert_eq!(initials(""), "");
         assert_eq!(format_runtime(5520), "1h 32m");
