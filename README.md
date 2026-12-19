@@ -8,6 +8,16 @@ A NixOS image for the Raspberry Pi 4 that boots straight into [Jellyview](jellyv
 client. Video plays in mpv on the Pi's hardware decoders (HEVC up to 4Kp60, H.264 up to 1080p),
 controlled with the TV remote over HDMI-CEC.
 
+![Home](docs/screenshots/home.jpg)
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/movies.jpg" alt="Library"></td>
+    <td><img src="docs/screenshots/details.jpg" alt="Details"></td>
+    <td><img src="docs/screenshots/search.jpg" alt="Search"></td>
+  </tr>
+</table>
+
 ## Install
 
 1. In Raspberry Pi Imager 2.1+, open
