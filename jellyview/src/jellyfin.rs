@@ -52,12 +52,130 @@ pub struct Item {
     pub community_rating: Option<f32>,
     pub official_rating: Option<String>,
     pub image_tags: HashMap<String, String>,
+    pub backdrop_image_tags: Vec<String>,
+    pub parent_backdrop_item_id: Option<String>,
+    pub parent_backdrop_image_tags: Vec<String>,
+    pub parent_logo_item_id: Option<String>,
+    pub parent_logo_image_tag: Option<String>,
+    pub parent_thumb_item_id: Option<String>,
+    pub parent_thumb_image_tag: Option<String>,
+    pub genres: Vec<String>,
     pub user_data: Option<UserData>,
 }
 
+/// The kinds of artwork Jellyfin keeps per item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    /// Poster (films, series) or still (episodes).
+    Primary,
+    /// Wide background art.
+    Backdrop,
+    /// Transparent title logo.
+    Logo,
+    /// 16:9 landscape card art.
+    Thumb,
+}
+
+impl ImageKind {
+    fn api_name(self) -> &'static str {
+        match self {
+            Self::Primary => "Primary",
+            Self::Backdrop => "Backdrop",
+            Self::Logo => "Logo",
+            Self::Thumb => "Thumb",
+        }
+    }
+}
+
+/// One image on the server: whose it is, which kind, and its cache tag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageRef {
+    pub item_id: String,
+    pub kind: ImageKind,
+    pub tag: String,
+}
+
+/// How large to fetch an image (the server scales it down).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageSize {
+    Height(u32),
+    Width(u32),
+    /// Scaled down to fit within the box, keeping its shape.
+    Fit {
+        width: u32,
+        height: u32,
+    },
+}
+
 impl Item {
-    pub fn primary_image_tag(&self) -> Option<&str> {
-        self.image_tags.get("Primary").map(String::as_str)
+    fn own_image(&self, kind: ImageKind) -> Option<ImageRef> {
+        let tag = match kind {
+            ImageKind::Backdrop => self.backdrop_image_tags.first(),
+            _ => self.image_tags.get(kind.api_name()),
+        }?;
+        Some(ImageRef {
+            item_id: self.id.clone(),
+            kind,
+            tag: tag.clone(),
+        })
+    }
+
+    fn parent_image(
+        &self,
+        kind: ImageKind,
+        id: &Option<String>,
+        tag: Option<&String>,
+    ) -> Option<ImageRef> {
+        Some(ImageRef {
+            item_id: id.clone()?,
+            kind,
+            tag: tag?.clone(),
+        })
+    }
+
+    pub fn primary_image(&self) -> Option<ImageRef> {
+        self.own_image(ImageKind::Primary)
+    }
+
+    /// Background art; episodes and seasons use their series'.
+    pub fn backdrop_image(&self) -> Option<ImageRef> {
+        self.own_image(ImageKind::Backdrop).or_else(|| {
+            self.parent_image(
+                ImageKind::Backdrop,
+                &self.parent_backdrop_item_id,
+                self.parent_backdrop_image_tags.first(),
+            )
+        })
+    }
+
+    /// Title logo; episodes and seasons use their series'.
+    pub fn logo_image(&self) -> Option<ImageRef> {
+        self.own_image(ImageKind::Logo).or_else(|| {
+            self.parent_image(
+                ImageKind::Logo,
+                &self.parent_logo_item_id,
+                self.parent_logo_image_tag.as_ref(),
+            )
+        })
+    }
+
+    /// Landscape art for wide cards: an episode's still, else thumb, else backdrop.
+    pub fn landscape_image(&self) -> Option<ImageRef> {
+        if (self.kind == "Episode" || self.is_wide())
+            && let Some(primary) = self.primary_image()
+        {
+            return Some(primary);
+        }
+        self.own_image(ImageKind::Thumb)
+            .or_else(|| {
+                self.parent_image(
+                    ImageKind::Thumb,
+                    &self.parent_thumb_item_id,
+                    self.parent_thumb_image_tag.as_ref(),
+                )
+            })
+            .or_else(|| self.backdrop_image())
+            .or_else(|| self.primary_image())
     }
 
     /// Something mpv can play directly (as opposed to a folder to browse into).
@@ -92,6 +210,21 @@ impl Item {
         } else {
             None
         }
+    }
+
+    /// The two lines under a card: the series and "S1:E3 · Title" for episodes,
+    /// otherwise the name and the year.
+    pub fn card_lines(&self) -> (String, Option<String>) {
+        if self.kind == "Episode"
+            && let Some(series) = &self.series_name
+        {
+            let episode = match (self.parent_index_number, self.index_number) {
+                (Some(s), Some(e)) => format!("S{s}:E{e} · {}", self.name),
+                _ => self.name.clone(),
+            };
+            return (series.clone(), Some(episode));
+        }
+        (self.name.clone(), self.subtitle())
     }
 
     /// Secondary line shown under a card: "S1:E3 · Series" for episodes, the year for films.
@@ -140,7 +273,9 @@ pub struct PlaybackReport {
 }
 
 /// Fields requested for every item listing.
-const ITEM_FIELDS: &str = "Overview,PrimaryImageAspectRatio,MediaSourceCount";
+const ITEM_FIELDS: &str = "Overview,Genres,PrimaryImageAspectRatio,MediaSourceCount";
+/// Artwork requested for every item listing (one of each).
+const IMAGE_TYPES: &str = "Primary,Backdrop,Logo,Thumb";
 
 #[derive(Clone)]
 pub struct Client {
@@ -234,6 +369,52 @@ impl Client {
         Ok(body.items)
     }
 
+    /// Like `get_items`, for endpoints that return a bare JSON array.
+    fn get_item_list(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Item>> {
+        let s = &self.session;
+        let mut request = self
+            .agent
+            .get(format!("{}{path}", s.server))
+            .header("Authorization", auth_header(&s.device_id, Some(&s.token)));
+        for (key, value) in query {
+            request = request.query(*key, *value);
+        }
+        let mut response = request
+            .call()
+            .with_context(|| format!("GET {path} failed"))?;
+        Ok(response.body_mut().read_json()?)
+    }
+
+    /// The next unwatched episode of each series in progress.
+    pub fn next_up(&self) -> Result<Vec<Item>> {
+        self.get_items(
+            "/Shows/NextUp",
+            &[
+                ("userId", &self.session.user_id),
+                ("limit", "24"),
+                ("fields", ITEM_FIELDS),
+                ("enableImageTypes", IMAGE_TYPES),
+                ("imageTypeLimit", "1"),
+                ("enableResumable", "false"),
+            ],
+        )
+    }
+
+    /// Recently added items in a library (new episodes grouped by series).
+    pub fn latest(&self, parent_id: &str) -> Result<Vec<Item>> {
+        self.get_item_list(
+            "/Items/Latest",
+            &[
+                ("userId", &self.session.user_id),
+                ("parentId", parent_id),
+                ("limit", "24"),
+                ("fields", ITEM_FIELDS),
+                ("enableImageTypes", IMAGE_TYPES),
+                ("imageTypeLimit", "1"),
+            ],
+        )
+    }
+
     /// The user's libraries (Movies, Shows, Music, ...).
     pub fn views(&self) -> Result<Vec<Item>> {
         self.get_items("/UserViews", &[("userId", &self.session.user_id)])
@@ -248,7 +429,7 @@ impl Client {
                 ("limit", "24"),
                 ("fields", ITEM_FIELDS),
                 ("mediaTypes", "Video"),
-                ("enableImageTypes", "Primary"),
+                ("enableImageTypes", IMAGE_TYPES),
             ],
         )
     }
@@ -263,7 +444,7 @@ impl Client {
                 ("sortBy", "ParentIndexNumber,IndexNumber,SortName"),
                 ("sortOrder", "Ascending"),
                 ("fields", ITEM_FIELDS),
-                ("enableImageTypes", "Primary"),
+                ("enableImageTypes", IMAGE_TYPES),
                 ("imageTypeLimit", "1"),
             ],
         )
@@ -282,22 +463,29 @@ impl Client {
                     "Movie,Series,Episode,MusicAlbum,Audio,BoxSet",
                 ),
                 ("fields", ITEM_FIELDS),
-                ("enableImageTypes", "Primary"),
+                ("enableImageTypes", IMAGE_TYPES),
             ],
         )
     }
 
-    /// Downloads an item's primary image (scaled server-side) to `dest`.
-    pub fn download_primary_image(
-        &self,
-        item_id: &str,
-        tag: &str,
-        max_height: u32,
-        dest: &Path,
-    ) -> Result<()> {
+    /// Downloads an image (scaled server-side) to `dest`. Logos stay PNG to keep
+    /// their transparency; everything else comes as JPEG.
+    pub fn download_image(&self, image: &ImageRef, size: ImageSize, dest: &Path) -> Result<()> {
+        let size = match size {
+            ImageSize::Height(h) => format!("fillHeight={h}"),
+            ImageSize::Width(w) => format!("fillWidth={w}"),
+            ImageSize::Fit { width, height } => format!("maxWidth={width}&maxHeight={height}"),
+        };
+        let format = match image.kind {
+            ImageKind::Logo => "Png",
+            _ => "Jpg",
+        };
         let url = format!(
-            "{}/Items/{item_id}/Images/Primary?fillHeight={max_height}&quality=85&format=Jpg&tag={tag}",
-            self.session.server
+            "{}/Items/{}/Images/{}?{size}&quality=85&format={format}&tag={}",
+            self.session.server,
+            image.item_id,
+            image.kind.api_name(),
+            image.tag,
         );
         let mut response = self.agent.get(&url).call()?;
         let bytes = response
@@ -336,7 +524,7 @@ impl Client {
                 ("userId", &self.session.user_id),
                 ("ids", id),
                 ("fields", ITEM_FIELDS),
-                ("enableImageTypes", "Primary"),
+                ("enableImageTypes", IMAGE_TYPES),
             ],
         )
     }

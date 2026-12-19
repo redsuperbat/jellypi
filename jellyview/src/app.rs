@@ -1,4 +1,9 @@
 //! The root view: login, home, library browsing, details and playback.
+//!
+//! Signed in, the screen is a narrow navigation rail on the left (search, home,
+//! one tile per library, the user) next to the current page. Home and detail
+//! pages show the highlighted item's backdrop behind its logo, details and the
+//! rows of cards, fading into the background.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -10,20 +15,22 @@ use anyhow::anyhow;
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    KeyDownEvent, ObjectFit, ScrollHandle, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, Window, actions, div, img, prelude::*, px, relative, rgb, rgba,
-    uniform_list,
+    KeyDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, ScrollHandle, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, Window, actions, div, img, prelude::*, px,
+    relative, rgb, rgba, uniform_list,
 };
 
+use crate::assets::Icon;
 use crate::cec::{self, RemoteKey};
 use crate::config;
 use crate::hwdec;
 use crate::image_cache::lru_image_cache;
-use crate::jellyfin::{self, Client, Item, TICKS_PER_SECOND};
+use crate::jellyfin::{self, Client, ImageRef, ImageSize, Item, TICKS_PER_SECOND};
 use crate::net;
 use crate::player::{self, PlayEvent};
 use crate::text_field::{FieldEvent, TextField};
 use crate::theme::*;
+use crate::ui::{self, ButtonStyle};
 
 actions!(jellyview, [Quit, Back, Refresh]);
 
@@ -39,11 +46,29 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// Decoded posters kept in memory; older ones are re-read from the disk cache.
+/// Decoded images kept in memory; older ones are re-read from the disk cache.
 const IMAGE_CACHE_ITEMS: usize = 160;
-/// Server-side scaling target for downloaded images (2x the card height for HiDPI).
-const POSTER_FETCH_HEIGHT: u32 = 450;
-const WIDE_FETCH_HEIGHT: u32 = 270;
+/// Server-side scaling targets for downloaded images (1.5x the card size).
+const POSTER_FETCH: ImageSize = ImageSize::Height(405);
+const WIDE_FETCH: ImageSize = ImageSize::Height(254);
+const BACKDROP_FETCH: ImageSize = ImageSize::Width(1600);
+const LOGO_FETCH: ImageSize = ImageSize::Fit {
+    width: 900,
+    height: 180,
+};
+/// Shown height of title logos.
+const LOGO_HEIGHT: f32 = 120.;
+const TILE_FETCH: ImageSize = ImageSize::Height(108);
+
+/// Home rows are ordered by this: resume, next up, then one per library.
+const ORDER_RESUME: usize = 0;
+const ORDER_NEXT_UP: usize = 1;
+const ORDER_LATEST: usize = 10;
+
+/// Rail entries before the libraries.
+const RAIL_SEARCH: usize = 0;
+const RAIL_HOME: usize = 1;
+const RAIL_LIBRARIES: usize = 2;
 
 enum Loadable<T> {
     Loading,
@@ -60,12 +85,13 @@ impl<T> Loadable<T> {
     }
 }
 
-/// A blocking request that loads a page's items.
+/// A blocking request that loads a list of items.
 type Fetch = Box<dyn FnOnce(&Client) -> anyhow::Result<Vec<Item>> + Send>;
 
 enum PageKind {
     Folder(Item),
     Detail(Item),
+    /// An empty term shows only the search field.
     Search(String),
 }
 
@@ -82,9 +108,20 @@ impl Page {
     fn title(&self) -> SharedString {
         match &self.kind {
             PageKind::Folder(item) | PageKind::Detail(item) => item.name.clone().into(),
-            PageKind::Search(term) => format!("Search: {term}").into(),
+            PageKind::Search(term) if term.is_empty() => "Search".into(),
+            PageKind::Search(term) => format!("Results for “{term}”").into(),
         }
     }
+}
+
+/// One horizontally scrolling row of cards on the home page.
+struct HomeRow {
+    order: usize,
+    title: SharedString,
+    /// Landscape cards (continue watching, next up) instead of posters.
+    wide: bool,
+    items: Arc<Vec<Item>>,
+    scroll: ScrollHandle,
 }
 
 /// The item currently playing in the external player.
@@ -100,6 +137,15 @@ enum ImageState {
     Failed,
 }
 
+/// A direction the remote's highlight moves in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
 pub struct JellyView {
     focus_handle: FocusHandle,
     client: Option<Client>,
@@ -112,7 +158,11 @@ pub struct JellyView {
     logging_in: bool,
 
     views: Loadable<Arc<Vec<Item>>>,
-    resume: Loadable<Arc<Vec<Item>>>,
+    home_rows: Vec<HomeRow>,
+    /// Home requests still running, and which load they belong to.
+    home_pending: usize,
+    home_generation: usize,
+    home_scroll: ScrollHandle,
     stack: Vec<Page>,
     next_page_id: usize,
 
@@ -121,22 +171,17 @@ pub struct JellyView {
     toast: Option<(SharedString, bool)>,
     toast_generation: usize,
     now_playing: Option<NowPlaying>,
+    account_menu: bool,
 
-    /// Show the remote's highlight; set by the first arrow key.
+    /// Show the remote's highlight; set by the first arrow key, cleared by the mouse.
     remote_active: bool,
     home_selected: usize,
-    home_scroll: ScrollHandle,
-    resume_scroll: ScrollHandle,
+    /// The highlight is in the rail, on this entry.
+    rail_focus: Option<usize>,
+    /// The home card under the mouse, shown in the hero.
+    hovered: Option<Item>,
+    last_mouse: Option<Point<Pixels>>,
     _subscriptions: Vec<Subscription>,
-}
-
-/// A direction the remote's highlight moves in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Direction {
-    Up,
-    Down,
-    Left,
-    Right,
 }
 
 impl JellyView {
@@ -153,7 +198,7 @@ impl JellyView {
         });
         let user_field = cx.new(|cx| TextField::new("Username", cx).with_text(user_text));
         let pass_field = cx.new(|cx| TextField::new("Password", cx).masked());
-        let search_field = cx.new(|cx| TextField::new("Search…", cx));
+        let search_field = cx.new(|cx| TextField::new("Movies, shows, episodes…", cx));
 
         let mut subscriptions = Vec::new();
         for field in [&server_field, &user_field, &pass_field] {
@@ -183,7 +228,10 @@ impl JellyView {
             login_error: None,
             logging_in: false,
             views: Loadable::Loading,
-            resume: Loadable::Loading,
+            home_rows: Vec::new(),
+            home_pending: 0,
+            home_generation: 0,
+            home_scroll: ScrollHandle::new(),
             stack: Vec::new(),
             next_page_id: 0,
             images: HashMap::new(),
@@ -191,10 +239,12 @@ impl JellyView {
             toast: None,
             toast_generation: 0,
             now_playing: None,
+            account_menu: false,
             remote_active: false,
             home_selected: 0,
-            home_scroll: ScrollHandle::new(),
-            resume_scroll: ScrollHandle::new(),
+            rail_focus: None,
+            hovered: None,
+            last_mouse: None,
             _subscriptions: subscriptions,
         };
         Self::check_hardware_decoding(cx);
@@ -297,8 +347,12 @@ impl JellyView {
         config::clear_session();
         self.stack.clear();
         self.views = Loadable::Loading;
-        self.resume = Loadable::Loading;
+        self.home_rows.clear();
+        self.home_generation += 1;
+        self.home_pending = 0;
         self.images.clear();
+        self.account_menu = false;
+        self.hovered = None;
         self.search_field.update(cx, |f, cx| f.clear(cx));
         self.focus_first_empty_login_field(window, cx);
         cx.notify();
@@ -312,34 +366,130 @@ impl JellyView {
 
     // ------------------------------------------------------------- loading
 
+    /// Loads (or refreshes in place) the libraries and the home rows.
     fn load_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let views_rx = net::run({
-            let client = client.clone();
-            move || client.views()
-        });
-        let resume_rx = net::run(move || client.resume());
+        self.home_generation += 1;
+        self.home_pending = 0;
+        let generation = self.home_generation;
 
+        self.fetch_home_row(
+            generation,
+            ORDER_RESUME,
+            "Continue watching".into(),
+            true,
+            Box::new(|c: &Client| c.resume()),
+            window,
+            cx,
+        );
+        self.fetch_home_row(
+            generation,
+            ORDER_NEXT_UP,
+            "Next up".into(),
+            true,
+            Box::new(|c: &Client| c.next_up()),
+            window,
+            cx,
+        );
+
+        self.home_pending += 1;
+        let views_rx = net::run(move || client.views());
         cx.spawn_in(window, async move |this, cx| {
             let views = views_rx.await.unwrap_or_else(|_| Err(anyhow!("cancelled")));
             this.update_in(cx, |this, window, cx| {
+                if this.home_generation != generation {
+                    return;
+                }
+                this.home_pending -= 1;
                 if let Err(err) = &views
                     && jellyfin::is_unauthorized(err)
                 {
                     this.session_expired(window, cx);
                     return;
                 }
+                if let Ok(views) = &views {
+                    this.home_rows
+                        .retain(|row| row.order < ORDER_LATEST + views.len());
+                    for (ix, view) in views.iter().enumerate() {
+                        if matches!(
+                            view.collection_type.as_deref(),
+                            Some("livetv" | "playlists" | "boxsets")
+                        ) {
+                            continue;
+                        }
+                        let id = view.id.clone();
+                        this.fetch_home_row(
+                            generation,
+                            ORDER_LATEST + ix,
+                            format!("Recently added in {}", view.name).into(),
+                            false,
+                            Box::new(move |c: &Client| c.latest(&id)),
+                            window,
+                            cx,
+                        );
+                    }
+                }
                 this.views = Loadable::from_result(views.map(Arc::new));
                 cx.notify();
             })
             .ok();
-            let resume = resume_rx
-                .await
-                .unwrap_or_else(|_| Err(anyhow!("cancelled")));
-            this.update(cx, |this, cx| {
-                this.resume = Loadable::from_result(resume.map(Arc::new));
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_home_row(
+        &mut self,
+        generation: usize,
+        order: usize,
+        title: SharedString,
+        wide: bool,
+        fetch: Fetch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.home_pending += 1;
+        let rx = net::run(move || fetch(&client));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|_| Err(anyhow!("cancelled")));
+            this.update_in(cx, |this, window, cx| {
+                if this.home_generation != generation {
+                    return;
+                }
+                this.home_pending -= 1;
+                match result {
+                    Ok(items) if !items.is_empty() => {
+                        let row = HomeRow {
+                            order,
+                            title,
+                            wide,
+                            items: Arc::new(items),
+                            scroll: ScrollHandle::new(),
+                        };
+                        match this.home_rows.iter_mut().find(|r| r.order == order) {
+                            // Keep the scroll position when refreshing.
+                            Some(existing) => {
+                                existing.title = row.title;
+                                existing.items = row.items;
+                            }
+                            None => {
+                                let at = this.home_rows.partition_point(|r| r.order < order);
+                                this.home_rows.insert(at, row);
+                            }
+                        }
+                    }
+                    Ok(_) => this.home_rows.retain(|r| r.order != order),
+                    Err(err) if jellyfin::is_unauthorized(&err) => {
+                        this.session_expired(window, cx);
+                        return;
+                    }
+                    Err(err) => log::warn!("home row {title} failed: {err:#}"),
+                }
                 cx.notify();
             })
             .ok();
@@ -362,6 +512,7 @@ impl JellyView {
             selected: 0,
             scroll: UniformListScrollHandle::new(),
         });
+        self.account_menu = false;
         if let Some(fetch) = fetch {
             self.load_page(id, fetch, cx);
         }
@@ -397,6 +548,7 @@ impl JellyView {
                 let id = item.id.clone();
                 Some(Box::new(move |c: &Client| c.children(&id)))
             }
+            PageKind::Search(term) if term.is_empty() => None,
             PageKind::Search(term) => {
                 let term = term.clone();
                 Some(Box::new(move |c: &Client| c.search(&term)))
@@ -419,6 +571,24 @@ impl JellyView {
         window.focus(&self.focus_handle, cx);
     }
 
+    /// Opens a library from the rail, replacing whatever was open.
+    fn open_library(&mut self, view: Item, window: &mut Window, cx: &mut Context<Self>) {
+        self.stack.clear();
+        self.open(view, window, cx);
+    }
+
+    /// Opens the search page from the rail and puts the cursor in its field.
+    fn open_search_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(
+            self.stack.last().map(|p| &p.kind),
+            Some(PageKind::Search(_))
+        ) {
+            self.stack.clear();
+            self.push_page(PageKind::Search(String::new()), None, cx);
+        }
+        window.focus(&self.search_field.focus_handle(cx), cx);
+    }
+
     fn open_search(&mut self, term: String, window: &mut Window, cx: &mut Context<Self>) {
         // Replace an existing search page instead of stacking them.
         if matches!(
@@ -434,14 +604,17 @@ impl JellyView {
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        self.account_menu = false;
+        self.rail_focus = None;
         if self.stack.pop().is_some() {
             window.focus(&self.focus_handle, cx);
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stack.clear();
+        self.account_menu = false;
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -451,11 +624,7 @@ impl JellyView {
             return;
         }
         match self.stack.last_mut() {
-            None => {
-                self.views = Loadable::Loading;
-                self.resume = Loadable::Loading;
-                self.load_home(window, cx);
-            }
+            None => self.load_home(window, cx),
             Some(page) => {
                 if let Some(fetch) = Self::fetch_for(&page.kind) {
                     page.items = Loadable::Loading;
@@ -467,253 +636,35 @@ impl JellyView {
         cx.notify();
     }
 
-    // -------------------------------------------------------------- remote
-
-    /// Feeds TV remote buttons (HDMI-CEC) into `on_remote`.
-    fn listen_to_tv_remote(window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut keys) = cec::spawn() else {
-            return;
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(key) = keys.next().await {
-                let alive = this
-                    .update_in(cx, |this, window, cx| this.on_remote(key, window, cx))
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Arrow keys and Enter on a keyboard work like the remote.
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.platform || modifiers.alt || modifiers.shift {
-            return;
-        }
-        let key = match event.keystroke.key.as_str() {
-            "up" => RemoteKey::Up,
-            "down" => RemoteKey::Down,
-            "left" => RemoteKey::Left,
-            "right" => RemoteKey::Right,
-            "enter" => RemoteKey::Select,
-            _ => return,
-        };
-        if self.client.is_some() && self.now_playing.is_none() {
-            self.on_remote(key, window, cx);
-            cx.stop_propagation();
-        }
-    }
-
-    fn on_remote(&mut self, key: RemoteKey, window: &mut Window, cx: &mut Context<Self>) {
-        log::debug!("remote: {key:?}");
-        if self.now_playing.is_some() {
-            self.control_player(key, cx);
-            return;
-        }
-        if self.client.is_none() {
-            return; // signing in needs a keyboard
-        }
-        let direction = match key {
-            RemoteKey::Up => Some(Direction::Up),
-            RemoteKey::Down => Some(Direction::Down),
-            RemoteKey::Left => Some(Direction::Left),
-            RemoteKey::Right => Some(Direction::Right),
-            _ => None,
-        };
-        match key {
-            RemoteKey::Back | RemoteKey::Stop => self.go_back(&Back, window, cx),
-            RemoteKey::Home => self.go_home(window, cx),
-            RemoteKey::Select | RemoteKey::Play | RemoteKey::PlayPause => {
-                if self.remote_active {
-                    self.activate_selected(window, cx);
-                } else {
-                    self.show_highlight(window, cx);
-                }
-            }
-            _ => {}
-        }
-        if let Some(direction) = direction {
-            if self.remote_active {
-                self.move_selection(direction, window, cx);
-            } else {
-                // The first press only shows where the highlight is.
-                self.show_highlight(window, cx);
-            }
-        }
-    }
-
-    fn show_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.remote_active = true;
-        window.focus(&self.focus_handle, cx);
-        let selected = self.selected();
-        self.select(selected, window, cx);
-    }
-
-    /// While mpv plays, the remote controls it over mpv's IPC socket.
-    fn control_player(&mut self, key: RemoteKey, cx: &mut Context<Self>) {
-        let command: &[&str] = match key {
-            RemoteKey::Select | RemoteKey::PlayPause => &["cycle", "pause"],
-            RemoteKey::Play => &["set", "pause", "no"],
-            RemoteKey::Pause => &["set", "pause", "yes"],
-            RemoteKey::Left | RemoteKey::Rewind => &["seek", "-10"],
-            RemoteKey::Right | RemoteKey::FastForward => &["seek", "30"],
-            RemoteKey::Up => &["seek", "60"],
-            RemoteKey::Down => &["seek", "-60"],
-            RemoteKey::Back | RemoteKey::Stop | RemoteKey::Home => {
-                self.stop_playback(cx);
-                return;
-            }
-        };
-        if let Err(err) = player::send_command(command) {
-            log::warn!("could not send {command:?} to mpv: {err}");
-        }
-    }
-
-    /// The selectable targets on the current screen, as row lengths in reading
-    /// order. A target's index counts across rows.
-    fn nav_rows(&self, window: &Window) -> Vec<usize> {
-        let width = window.viewport_size().width.as_f32();
-        match self.stack.last() {
-            None => {
-                let mut rows = Vec::new();
-                if let Loadable::Loaded(resume) = &self.resume
-                    && !resume.is_empty()
-                {
-                    rows.push(resume.len());
-                }
-                if let Loadable::Loaded(views) = &self.views {
-                    rows.extend(grid_rows(views.len(), grid_columns(views, width)));
-                }
-                rows
-            }
-            Some(Page {
-                kind: PageKind::Detail(item),
-                ..
-            }) => {
-                if !item.is_playable() {
-                    Vec::new()
-                } else if item.resume_position_ticks() / TICKS_PER_SECOND > 0 {
-                    vec![2] // Resume, Play from start
-                } else {
-                    vec![1]
-                }
-            }
-            Some(page) => match &page.items {
-                Loadable::Loaded(items) => {
-                    grid_rows(items.len(), grid_columns(items, width)).collect()
-                }
-                _ => Vec::new(),
-            },
-        }
-    }
-
-    fn selected(&self) -> usize {
-        match self.stack.last() {
-            None => self.home_selected,
-            Some(page) => page.selected,
-        }
-    }
-
-    fn move_selection(
-        &mut self,
-        direction: Direction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rows = self.nav_rows(window);
-        let next = step(&rows, self.selected(), direction);
-        self.select(next, window, cx);
-    }
-
-    /// Highlights target `index` (clamped to the screen) and scrolls it into view.
-    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.nav_rows(window);
-        let total: usize = rows.iter().sum();
-        let index = index.min(total.saturating_sub(1));
-        let row = row_of(&rows, index).map_or(0, |(row, _)| row);
-        match self.stack.last_mut() {
-            None => {
-                self.home_selected = index;
-                // Children of the home page: [title, resume row, title, libraries],
-                // or [title, libraries] when there is nothing to resume.
-                let resume_len = self.resume_len();
-                if index < resume_len {
-                    self.home_scroll.scroll_to_item(0);
-                    self.resume_scroll.scroll_to_item(index);
-                } else {
-                    self.home_scroll
-                        .scroll_to_item(if resume_len > 0 { 3 } else { 1 });
-                }
-            }
-            Some(page) => {
-                page.selected = index;
-                page.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-            }
-        }
-        cx.notify();
-    }
-
-    fn resume_len(&self) -> usize {
-        match &self.resume {
-            Loadable::Loaded(items) => items.len(),
-            _ => 0,
-        }
-    }
-
-    fn activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let index = self.selected();
-        let target = match self.stack.last() {
-            None => {
-                let resume_len = self.resume_len();
-                match (&self.resume, &self.views) {
-                    (Loadable::Loaded(resume), _) if index < resume_len => {
-                        resume.get(index).cloned()
-                    }
-                    (_, Loadable::Loaded(views)) => views.get(index - resume_len).cloned(),
-                    _ => None,
-                }
-            }
-            Some(Page {
-                kind: PageKind::Detail(item),
-                ..
-            }) => {
-                if item.is_playable() {
-                    let item = item.clone();
-                    self.play(&item, index == 1, window, cx);
-                }
-                return;
-            }
-            Some(page) => match &page.items {
-                Loadable::Loaded(items) => items.get(index).cloned(),
-                _ => None,
-            },
-        };
-        if let Some(item) = target {
-            self.open(item, window, cx);
-        }
-    }
-
     // -------------------------------------------------------------- images
 
-    /// Returns the cached poster for `item`, starting a download if needed.
-    fn image_path(&mut self, item: &Item, cx: &mut Context<Self>) -> Option<PathBuf> {
-        let tag = item.primary_image_tag()?;
-        let height = if item.is_wide() {
-            WIDE_FETCH_HEIGHT
-        } else {
-            POSTER_FETCH_HEIGHT
+    /// Returns the cached file for `image`, starting a download if needed.
+    fn image_path(
+        &mut self,
+        image: &ImageRef,
+        size: ImageSize,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        let size_key = match size {
+            ImageSize::Height(h) => format!("h{h}"),
+            ImageSize::Width(w) => format!("w{w}"),
+            ImageSize::Fit { width, height } => format!("f{width}x{height}"),
         };
-        let key = format!("{}-{tag}-{height}", item.id);
+        let extension = match image.kind {
+            jellyfin::ImageKind::Logo => "png",
+            _ => "jpg",
+        };
+        let key = format!(
+            "{}-{:?}-{}-{size_key}",
+            image.item_id, image.kind, image.tag
+        );
         match self.images.get(&key) {
             Some(ImageState::Ready(path)) => return Some(path.clone()),
             Some(ImageState::Loading | ImageState::Failed) => return None,
             None => {}
         }
 
-        let path = self.image_dir.join(format!("{key}.jpg"));
+        let path = self.image_dir.join(format!("{key}.{extension}"));
         if path.is_file() {
             self.images.insert(key, ImageState::Ready(path.clone()));
             return Some(path);
@@ -721,12 +672,8 @@ impl JellyView {
 
         let client = self.client.clone()?;
         self.images.insert(key.clone(), ImageState::Loading);
-        let (id, tag) = (item.id.clone(), tag.to_string());
-        let rx = net::run(move || {
-            client
-                .download_primary_image(&id, &tag, height, &path)
-                .map(|()| path)
-        });
+        let image = image.clone();
+        let rx = net::run(move || client.download_image(&image, size, &path).map(|()| path));
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or_else(|_| Err(anyhow!("cancelled")));
             this.update(cx, |this, cx| {
@@ -865,48 +812,6 @@ impl JellyView {
         }
     }
 
-    fn render_now_playing(&self, np: &NowPlaying, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("now-playing")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x000000e6))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(TEXT_DIM))
-                    .child("Now playing"),
-            )
-            .child(
-                div()
-                    .text_3xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT))
-                    .child(np.title.clone()),
-            )
-            .when_some(np.decoder.clone(), |this, decoder| {
-                this.child(div().text_sm().text_color(rgb(TEXT_DIM)).child(decoder))
-            })
-            .child(
-                div()
-                    .mt_4()
-                    .text_sm()
-                    .text_color(rgb(TEXT_DIM))
-                    .child("Press Back on the remote, or Esc in the player, to come back here."),
-            )
-            .child(
-                button("stop-playback", "Stop playback", false)
-                    .mt_2()
-                    .on_click(cx.listener(|this, _, _, cx| this.stop_playback(cx))),
-            )
-    }
-
     /// Detects hardware decoders in the background and warns if the Pi can't use them.
     fn check_hardware_decoding(cx: &mut Context<Self>) {
         let rx = net::run(|| hwdec::caps().warnings());
@@ -940,6 +845,325 @@ impl JellyView {
         cx.notify();
     }
 
+    // -------------------------------------------------------------- remote
+
+    /// Feeds TV remote buttons (HDMI-CEC) into `on_remote`.
+    fn listen_to_tv_remote(window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut keys) = cec::spawn() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(key) = keys.next().await {
+                let alive = this
+                    .update_in(cx, |this, window, cx| this.on_remote(key, window, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Arrow keys and Enter on a keyboard work like the remote.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt || modifiers.shift {
+            return;
+        }
+        let key = match event.keystroke.key.as_str() {
+            "up" => RemoteKey::Up,
+            "down" => RemoteKey::Down,
+            "left" => RemoteKey::Left,
+            "right" => RemoteKey::Right,
+            "enter" => RemoteKey::Select,
+            _ => return,
+        };
+        if self.client.is_some() && self.now_playing.is_none() {
+            self.on_remote(key, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Using the mouse hides the remote's highlight.
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let moved = self.last_mouse.is_some_and(|last| last != event.position);
+        self.last_mouse = Some(event.position);
+        if moved && self.remote_active {
+            self.remote_active = false;
+            self.rail_focus = None;
+            cx.notify();
+        }
+    }
+
+    fn on_remote(&mut self, key: RemoteKey, window: &mut Window, cx: &mut Context<Self>) {
+        log::debug!("remote: {key:?}");
+        if self.now_playing.is_some() {
+            self.control_player(key, cx);
+            return;
+        }
+        if self.client.is_none() {
+            return; // signing in needs a keyboard
+        }
+        self.account_menu = false;
+        let direction = match key {
+            RemoteKey::Up => Some(Direction::Up),
+            RemoteKey::Down => Some(Direction::Down),
+            RemoteKey::Left => Some(Direction::Left),
+            RemoteKey::Right => Some(Direction::Right),
+            _ => None,
+        };
+        match key {
+            RemoteKey::Back | RemoteKey::Stop => return self.go_back(&Back, window, cx),
+            RemoteKey::Home => {
+                self.rail_focus = None;
+                return self.go_home(window, cx);
+            }
+            _ => {}
+        }
+        if !self.remote_active {
+            // The first press only shows where the highlight is.
+            self.show_highlight(window, cx);
+            return;
+        }
+        if let Some(entry) = self.rail_focus {
+            self.on_remote_in_rail(entry, key, direction, window, cx);
+            return;
+        }
+        match (key, direction) {
+            (RemoteKey::Select | RemoteKey::Play | RemoteKey::PlayPause, _) => {
+                self.activate_selected(window, cx)
+            }
+            (_, Some(direction)) => self.move_selection(direction, window, cx),
+            _ => {}
+        }
+    }
+
+    fn on_remote_in_rail(
+        &mut self,
+        entry: usize,
+        key: RemoteKey,
+        direction: Option<Direction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let last = self.rail_len() - 1;
+        match (key, direction) {
+            (_, Some(Direction::Up)) => self.rail_focus = Some(entry.saturating_sub(1)),
+            (_, Some(Direction::Down)) => self.rail_focus = Some((entry + 1).min(last)),
+            (_, Some(Direction::Right)) => {
+                self.rail_focus = None;
+                let selected = self.selected();
+                self.select(selected, window, cx);
+            }
+            (RemoteKey::Select | RemoteKey::Play | RemoteKey::PlayPause, _) => {
+                self.rail_focus = None;
+                self.activate_rail(entry, window, cx);
+                if entry != RAIL_SEARCH {
+                    self.select(0, window, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn show_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote_active = true;
+        window.focus(&self.focus_handle, cx);
+        if self.nav_rows(window).is_empty() {
+            // Nothing to highlight on the page (e.g. search): start in the rail.
+            self.rail_focus = Some(self.current_rail_entry());
+            cx.notify();
+        } else {
+            let selected = self.selected();
+            self.select(selected, window, cx);
+        }
+    }
+
+    /// While mpv plays, the remote controls it over mpv's IPC socket.
+    fn control_player(&mut self, key: RemoteKey, cx: &mut Context<Self>) {
+        let command: &[&str] = match key {
+            RemoteKey::Select | RemoteKey::PlayPause => &["cycle", "pause"],
+            RemoteKey::Play => &["set", "pause", "no"],
+            RemoteKey::Pause => &["set", "pause", "yes"],
+            RemoteKey::Left | RemoteKey::Rewind => &["seek", "-10"],
+            RemoteKey::Right | RemoteKey::FastForward => &["seek", "30"],
+            RemoteKey::Up => &["seek", "60"],
+            RemoteKey::Down => &["seek", "-60"],
+            RemoteKey::Back | RemoteKey::Stop | RemoteKey::Home => {
+                self.stop_playback(cx);
+                return;
+            }
+        };
+        if let Err(err) = player::send_command(command) {
+            log::warn!("could not send {command:?} to mpv: {err}");
+        }
+    }
+
+    fn rail_len(&self) -> usize {
+        RAIL_LIBRARIES + self.library_views().len()
+    }
+
+    fn library_views(&self) -> &[Item] {
+        match &self.views {
+            Loadable::Loaded(views) => views,
+            _ => &[],
+        }
+    }
+
+    /// The rail entry for what is open: search, home or a library.
+    fn current_rail_entry(&self) -> usize {
+        match self.stack.first().map(|p| &p.kind) {
+            None => RAIL_HOME,
+            Some(PageKind::Search(_)) => RAIL_SEARCH,
+            Some(PageKind::Folder(item)) => self
+                .library_views()
+                .iter()
+                .position(|v| v.id == item.id)
+                .map_or(RAIL_HOME, |ix| RAIL_LIBRARIES + ix),
+            Some(PageKind::Detail(_)) => RAIL_HOME,
+        }
+    }
+
+    fn activate_rail(&mut self, entry: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match entry {
+            RAIL_SEARCH => self.open_search_page(window, cx),
+            RAIL_HOME => self.go_home(window, cx),
+            _ => {
+                if let Some(view) = self.library_views().get(entry - RAIL_LIBRARIES).cloned() {
+                    self.open_library(view, window, cx);
+                }
+            }
+        }
+    }
+
+    /// The selectable targets on the current page, as row lengths in reading
+    /// order. A target's index counts across rows.
+    fn nav_rows(&self, window: &Window) -> Vec<usize> {
+        let width = content_width(window);
+        match self.stack.last() {
+            None => self.home_rows.iter().map(|row| row.items.len()).collect(),
+            Some(Page {
+                kind: PageKind::Detail(item),
+                ..
+            }) => {
+                if !item.is_playable() {
+                    Vec::new()
+                } else if item.resume_position_ticks() / TICKS_PER_SECOND > 0 {
+                    vec![2] // Resume, Play from start
+                } else {
+                    vec![1]
+                }
+            }
+            Some(page) => match &page.items {
+                Loadable::Loaded(items) => {
+                    grid_rows(items.len(), grid_columns(items, width)).collect()
+                }
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    fn selected(&self) -> usize {
+        match self.stack.last() {
+            None => self.home_selected,
+            Some(page) => page.selected,
+        }
+    }
+
+    fn move_selection(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.nav_rows(window);
+        let current = self.selected();
+        let at_left_edge = row_of(&rows, current).is_none_or(|(_, col)| col == 0);
+        if direction == Direction::Left && at_left_edge {
+            self.rail_focus = Some(self.current_rail_entry());
+            cx.notify();
+            return;
+        }
+        let next = step(&rows, current, direction);
+        self.select(next, window, cx);
+    }
+
+    /// Highlights target `index` (clamped to the page) and scrolls it into view.
+    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.nav_rows(window);
+        let total: usize = rows.iter().sum();
+        let index = index.min(total.saturating_sub(1));
+        let (row, col) = row_of(&rows, index).unwrap_or((0, 0));
+        match self.stack.last_mut() {
+            None => {
+                self.home_selected = index;
+                // The home page's children are [hero, row 0, row 1, ...]; show the
+                // hero while on the first row.
+                self.home_scroll
+                    .scroll_to_item(if row == 0 { 0 } else { row + 1 });
+                if let Some(home_row) = self.home_rows.get(row) {
+                    home_row.scroll.scroll_to_item(col);
+                }
+            }
+            Some(page) => {
+                page.selected = index;
+                page.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
+        cx.notify();
+    }
+
+    fn home_item_at(&self, index: usize) -> Option<&Item> {
+        let mut start = 0;
+        for row in &self.home_rows {
+            if index < start + row.items.len() {
+                return row.items.get(index - start);
+            }
+            start += row.items.len();
+        }
+        None
+    }
+
+    fn activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.selected();
+        let target = match self.stack.last() {
+            None => self.home_item_at(index).cloned(),
+            Some(Page {
+                kind: PageKind::Detail(item),
+                ..
+            }) => {
+                if item.is_playable() {
+                    let item = item.clone();
+                    self.play(&item, index == 1, window, cx);
+                }
+                return;
+            }
+            Some(page) => match &page.items {
+                Loadable::Loaded(items) => items.get(index).cloned(),
+                _ => None,
+            },
+        };
+        if let Some(item) = target {
+            self.open(item, window, cx);
+        }
+    }
+
+    /// The item the home page's hero describes: the highlighted card, else the one
+    /// under the mouse, else the first.
+    fn hero_item(&self) -> Option<Item> {
+        if self.remote_active
+            && self.rail_focus.is_none()
+            && let Some(item) = self.home_item_at(self.home_selected)
+        {
+            return Some(item.clone());
+        }
+        self.hovered
+            .clone()
+            .or_else(|| self.home_item_at(0).cloned())
+    }
+
     // ----------------------------------------------------------- rendering
 
     fn render_login(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -951,25 +1175,24 @@ impl JellyView {
             .justify_center()
             .child(
                 div()
-                    .w(px(400.))
+                    .w(px(440.))
                     .p_8()
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .rounded_lg()
+                    .rounded_xl()
                     .bg(rgb(HEADER_BG))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .child(
                         div()
-                            .text_2xl()
+                            .text_3xl()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(TEXT))
                             .child("Jellyview"),
                     )
                     .child(
                         div()
-                            .text_sm()
                             .text_color(rgb(TEXT_DIM))
                             .mb_2()
                             .child("Sign in to your Jellyfin server"),
@@ -984,103 +1207,331 @@ impl JellyView {
                         this.child(div().text_sm().text_color(rgb(DANGER)).child(err))
                     })
                     .child(
-                        button(
-                            "login",
-                            if self.logging_in {
-                                "Signing in…"
-                            } else {
-                                "Sign in"
-                            },
-                            true,
-                        )
-                        .mt_2()
-                        .on_click(cx.listener(|this, _, window, cx| this.submit_login(window, cx))),
+                        div().mt_3().flex().child(
+                            ui::pill_button(
+                                "login",
+                                None,
+                                if self.logging_in {
+                                    "Signing in…"
+                                } else {
+                                    "Sign in"
+                                },
+                                ButtonStyle::Primary,
+                                false,
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.submit_login(window, cx)),
+                            ),
+                        ),
                     ),
             )
     }
 
-    fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_rail(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.current_rail_entry();
+        let focused = self.rail_focus.filter(|_| self.remote_active);
+        let views: Vec<Item> = self.library_views().to_vec();
+        let tiles: Vec<Option<PathBuf>> = views
+            .iter()
+            .map(|view| {
+                view.primary_image()
+                    .and_then(|image| self.image_path(&image, TILE_FETCH, cx))
+            })
+            .collect();
         let user = self
             .client
             .as_ref()
             .map(|c| c.session.user_name.clone())
             .unwrap_or_default();
-        let at_home = self.stack.is_empty();
-        div()
+
+        let entry = |id: SharedString, ix: usize, content: AnyElement| {
+            let active = ix == current;
+            div()
+                .relative()
+                .w_full()
+                .flex()
+                .justify_center()
+                .when(active, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(14.))
+                            .w(px(4.))
+                            .h(px(26.))
+                            .rounded_r_md()
+                            .bg(rgb(ACCENT)),
+                    )
+                })
+                .child(
+                    div()
+                        .id(ElementId::Name(id))
+                        .size(px(54.))
+                        .rounded_xl()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_2()
+                        .border_color(rgba(if focused == Some(ix) {
+                            ui::with_alpha(FOCUS, 0xff)
+                        } else {
+                            0
+                        }))
+                        .when(active && ix < RAIL_LIBRARIES, |this| this.bg(rgba(CHIP_BG)))
+                        .hover(|s| s.bg(rgba(CHIP_BG)))
+                        .cursor_pointer()
+                        .child(content)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.rail_focus = None;
+                            this.activate_rail(ix, window, cx);
+                        })),
+                )
+        };
+        let icon_color = |ix: usize| if ix == current { ACCENT } else { TEXT };
+
+        let mut rail = div()
             .flex_none()
-            .h(px(56.))
-            .px(px(PAGE_PAD))
+            .w(px(RAIL_W))
+            .h_full()
+            .bg(rgba(RAIL_BG))
             .flex()
+            .flex_col()
             .items_center()
             .gap_3()
-            .bg(rgb(HEADER_BG))
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .when(!at_home, |this| {
-                this.child(
-                    button("back", "← Back", false).on_click(
-                        cx.listener(|this, _, window, cx| this.go_back(&Back, window, cx)),
-                    ),
-                )
-            })
-            .child(
-                div()
-                    .id("home-link")
-                    .cursor_pointer()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
+            .py_6()
+            .child(entry(
+                "rail-search".into(),
+                RAIL_SEARCH,
+                ui::icon(Icon::Search, 26., icon_color(RAIL_SEARCH)).into_any_element(),
+            ))
+            .child(entry(
+                "rail-home".into(),
+                RAIL_HOME,
+                ui::icon(Icon::Home, 26., icon_color(RAIL_HOME)).into_any_element(),
+            ))
+            .child(div().my_1().w(px(40.)).h(px(1.)).bg(rgb(BORDER)));
+
+        for (ix, (view, image)) in views.iter().zip(tiles).enumerate() {
+            let name: SharedString = view.name.clone().into();
+            // Jellyfin's library art already carries the library's name.
+            let content = match image {
+                Some(path) => img(path)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(CARD_BG))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(TEXT))
-                    .child("Jellyview")
-                    .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx))),
-            )
-            .when_some(self.stack.last().map(Page::title), |this, title| {
-                this.child(div().text_color(rgb(TEXT_DIM)).child("/"))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_shrink(1.)
-                            .truncate()
-                            .text_color(rgb(TEXT))
-                            .child(title),
-                    )
-            })
-            .child(div().flex_1())
+                    .child(div().px_1().truncate().child(name))
+                    .into_any_element(),
+            };
+            rail = rail.child(entry(
+                format!("rail-{}", view.id).into(),
+                RAIL_LIBRARIES + ix,
+                content,
+            ));
+        }
+
+        rail.child(div().flex_1()).child(
+            div()
+                .id("account")
+                .size(px(44.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(ACCENT))
+                .text_color(rgb(ON_ACCENT))
+                .font_weight(FontWeight::BOLD)
+                .cursor_pointer()
+                .child(ui::initials(&user))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.account_menu = !this.account_menu;
+                    cx.notify();
+                })),
+        )
+    }
+
+    fn render_account_menu(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let user = self
+            .client
+            .as_ref()
+            .map(|c| c.session.user_name.clone())
+            .unwrap_or_default();
+        div()
+            .id("account-menu")
+            .occlude()
+            .absolute()
+            .left(px(RAIL_W + 8.))
+            .bottom(px(16.))
+            .w(px(240.))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded_xl()
+            .bg(rgb(HEADER_BG))
+            .border_1()
+            .border_color(rgb(BORDER))
             .child(
                 div()
-                    .w(px(240.))
-                    .flex_none()
-                    .child(self.search_field.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
                     .text_sm()
                     .text_color(rgb(TEXT_DIM))
+                    .child("Signed in as"),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(user),
             )
             .child(
-                button("logout", "Sign out", false)
+                div().flex().child(
+                    ui::pill_button(
+                        "logout",
+                        Some(Icon::Logout),
+                        "Sign out",
+                        ButtonStyle::Secondary,
+                        false,
+                    )
                     .on_click(cx.listener(|this, _, window, cx| this.logout(window, cx))),
+                ),
             )
     }
 
-    fn render_card(&mut self, item: &Item, selected: bool, cx: &mut Context<Self>) -> AnyElement {
-        let wide = item.is_wide();
+    /// The item's backdrop, top right, fading into the background.
+    fn render_backdrop(
+        &mut self,
+        item: Option<&Item>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let image = item?.backdrop_image()?;
+        let path = self.image_path(&image, BACKDROP_FETCH, cx)?;
+        let width = content_width(window) * 0.85;
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .w(px(width))
+                .h(px(width / 1.8))
+                .overflow_hidden()
+                .child(img(path).size_full().object_fit(ObjectFit::Cover))
+                .children(ui::backdrop_fades())
+                .into_any_element(),
+        )
+    }
+
+    /// Logo (or title) and what the item is about. `full` adds the whole overview
+    /// instead of three lines; `actions` (e.g. play buttons) go under the details.
+    fn render_overview(
+        &mut self,
+        item: &Item,
+        full: bool,
+        actions: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let logo = item
+            .logo_image()
+            .and_then(|image| self.image_path(&image, LOGO_FETCH, cx));
+        let has_logo = logo.is_some();
+        let (title, subtitle) = if item.kind == "Episode" {
+            let episode = match (item.parent_index_number, item.index_number) {
+                (Some(s), Some(e)) => format!("S{s}:E{e} · {}", item.name),
+                _ => item.name.clone(),
+            };
+            (
+                item.series_name
+                    .clone()
+                    .unwrap_or_else(|| item.name.clone()),
+                Some(episode),
+            )
+        } else {
+            (item.name.clone(), has_logo.then(|| item.name.clone()))
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(match logo {
+                // The height sets the size; the width follows the logo's shape.
+                Some(path) => div()
+                    .mb_2()
+                    .child(img(path).h(px(LOGO_HEIGHT)))
+                    .into_any_element(),
+                None => div()
+                    .text_size(px(46.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .line_clamp(2)
+                    .child(title)
+                    .into_any_element(),
+            })
+            .when_some(subtitle, |this, subtitle| {
+                this.child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(subtitle),
+                )
+            })
+            .when_some(ui::meta_line(item), |this, meta| this.child(meta))
+            .children(actions)
+            .when_some(item.overview.clone(), |this, overview| {
+                this.child(
+                    div()
+                        .text_lg()
+                        .text_color(rgb(TEXT))
+                        .line_height(relative(1.5))
+                        .when(!full, |this| this.line_clamp(3))
+                        .child(overview),
+                )
+            })
+            .when_some(ui::genre_chips(item), |this, chips| this.child(chips))
+            .into_any_element()
+    }
+
+    fn render_card(
+        &mut self,
+        item: &Item,
+        wide: bool,
+        selected: bool,
+        hover_hero: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (w, h) = if wide {
             (WIDE_W, WIDE_H)
         } else {
             (POSTER_W, POSTER_H)
         };
-        let image = self.image_path(item, cx);
+        let image = if wide {
+            item.landscape_image()
+        } else {
+            item.primary_image()
+        };
+        let image = image.and_then(|image| {
+            self.image_path(&image, if wide { WIDE_FETCH } else { POSTER_FETCH }, cx)
+        });
         let played = item.user_data.as_ref().is_some_and(|d| d.played);
-        let initial: SharedString = item
-            .name
+        let (title, subtitle) = item.card_lines();
+        let initial: SharedString = title
             .chars()
             .next()
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_default()
             .into();
         let target = item.clone();
+        let hovered_item = item.clone();
 
         div()
             .id(ElementId::Name(format!("card-{}", item.id).into()))
@@ -1092,20 +1543,28 @@ impl JellyView {
             .cursor_pointer()
             .group("card")
             .on_click(cx.listener(move |this, _, window, cx| this.open(target.clone(), window, cx)))
+            .when(hover_hero, |this| {
+                this.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.hovered = Some(hovered_item.clone());
+                        cx.notify();
+                    }
+                }))
+            })
             .child(
                 div()
                     .relative()
                     .w(px(w))
                     .h(px(h))
-                    .rounded_md()
+                    .rounded_lg()
                     .overflow_hidden()
                     .bg(rgb(CARD_BG))
-                    .border_2()
-                    .border_color(if selected {
-                        rgb(TEXT)
+                    .border_3()
+                    .border_color(rgba(if selected {
+                        ui::with_alpha(FOCUS, 0xff)
                     } else {
-                        rgba(0x00000000)
-                    })
+                        0
+                    }))
                     .group_hover("card", |s| s.border_color(rgb(ACCENT)))
                     .child(match image {
                         Some(path) => img(path)
@@ -1126,44 +1585,50 @@ impl JellyView {
                         this.child(
                             div()
                                 .absolute()
-                                .top_1()
-                                .right_1()
-                                .size(px(22.))
+                                .top_2()
+                                .right_2()
+                                .size(px(26.))
                                 .rounded_full()
-                                .bg(rgb(SUCCESS))
+                                .bg(rgb(ACCENT))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_xs()
-                                .text_color(rgb(0x000000))
-                                .child("✓"),
+                                .child(ui::icon(Icon::Check, 16., ON_ACCENT)),
                         )
                     })
                     .when_some(item.progress(), |this, progress| {
                         this.child(
                             div()
                                 .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(4.))
-                                .bg(rgba(0x00000099))
-                                .child(div().h_full().w(relative(progress)).bg(rgb(ACCENT))),
+                                .bottom_2()
+                                .left_2()
+                                .right_2()
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(rgba(0x0000_0099))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .w(relative(progress))
+                                        .bg(rgb(ACCENT)),
+                                ),
                         )
                     }),
             )
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(TEXT))
-                    .when(selected, |this| this.font_weight(FontWeight::BOLD))
+                    .mt_1()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if selected { FOCUS } else { TEXT }))
                     .truncate()
-                    .child(item.name.clone()),
+                    .child(title),
             )
-            .when_some(item.subtitle(), |this, subtitle| {
+            .when_some(subtitle, |this, subtitle| {
                 this.child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(rgb(TEXT_DIM))
                         .truncate()
                         .child(subtitle),
@@ -1172,65 +1637,132 @@ impl JellyView {
             .into_any_element()
     }
 
-    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.remote_active.then_some(self.home_selected);
-        let resume_len = self.resume_len();
-        let views =
-            match &self.views {
-                Loadable::Loading => status("Loading libraries…").into_any_element(),
-                Loadable::Failed(err) => error_status(err.clone()).into_any_element(),
-                Loadable::Loaded(views) if views.is_empty() => {
-                    status("No libraries are shared with this user.").into_any_element()
-                }
-                Loadable::Loaded(views) => {
-                    let views = views.clone();
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(GRID_GAP))
-                        .children(views.iter().enumerate().map(|(i, v)| {
-                            self.render_card(v, selected == Some(resume_len + i), cx)
-                        }))
-                        .into_any_element()
-                }
-            };
-        let resume = match &self.resume {
-            Loadable::Loaded(items) if !items.is_empty() => {
-                let items = items.clone();
-                Some(
-                    div()
-                        .id("resume-row")
-                        .overflow_x_scroll()
-                        .track_scroll(&self.resume_scroll)
-                        .flex()
-                        .gap(px(GRID_GAP))
-                        .pb_2()
-                        .children(
-                            items
-                                .iter()
-                                .enumerate()
-                                .map(|(ix, i)| self.render_card(i, selected == Some(ix), cx)),
-                        ),
-                )
-            }
-            _ => None,
-        };
+    fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let hero = self.hero_item();
+        let backdrop = self.render_backdrop(hero.as_ref(), window, cx);
+        let selected =
+            (self.remote_active && self.rail_focus.is_none()).then_some(self.home_selected);
+        let viewport_h = window.viewport_size().height.as_f32();
 
-        div()
+        let hero_info = div()
+            .flex_none()
+            .min_h(px((viewport_h - 400.).max(280.)))
+            .flex()
+            .flex_col()
+            .justify_end()
+            .pb_8()
+            .child(
+                div()
+                    .w(relative(0.55))
+                    .min_w(px(480.))
+                    .when_some(hero, |this, item| {
+                        this.child(self.render_overview(&item, false, None, cx))
+                    }),
+            );
+
+        let mut content = div()
             .id("home")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.home_scroll)
-            .p(px(PAGE_PAD))
+            .px(px(PAGE_PAD))
+            .pb(px(PAGE_PAD))
+            .flex()
+            .flex_col()
+            .gap_8()
+            .child(hero_info);
+
+        if self.home_rows.is_empty() {
+            content = content.child(match &self.views {
+                Loadable::Failed(err) => ui::error_status(err.clone()).into_any_element(),
+                _ if self.home_pending > 0 => ui::status("Loading…").into_any_element(),
+                _ => ui::status("Nothing here yet. Add some media to your server.")
+                    .into_any_element(),
+            });
+        }
+
+        let mut start = 0;
+        let rows: Vec<(SharedString, bool, Arc<Vec<Item>>, ScrollHandle)> = self
+            .home_rows
+            .iter()
+            .map(|r| (r.title.clone(), r.wide, r.items.clone(), r.scroll.clone()))
+            .collect();
+        for (ix, (title, wide, items, scroll)) in rows.into_iter().enumerate() {
+            let cards: Vec<AnyElement> = items
+                .iter()
+                .enumerate()
+                .map(|(col, item)| {
+                    let wide = wide || item.is_wide();
+                    self.render_card(item, wide, selected == Some(start + col), true, cx)
+                })
+                .collect();
+            start += items.len();
+            content = content.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(ui::section_title(title))
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("home-row-{ix}").into()))
+                            .overflow_x_scroll()
+                            .track_scroll(&scroll)
+                            .flex()
+                            .gap(px(GRID_GAP))
+                            .p(px(4.))
+                            .children(cards),
+                    ),
+            );
+        }
+
+        div()
+            .size_full()
+            .relative()
+            .children(backdrop)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_page_header(
+        &mut self,
+        page_kind: &PageKind,
+        title: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let back = ui::icon_button("back", Icon::Back)
+            .on_click(cx.listener(|this, _, window, cx| this.go_back(&Back, window, cx)));
+        let mut header = div()
+            .flex_none()
+            .px(px(PAGE_PAD))
+            .pt_6()
+            .pb_4()
             .flex()
             .flex_col()
             .gap_4()
-            .when_some(resume, |this, row| {
-                this.child(section_title("Continue watching")).child(row)
-            })
-            .child(section_title("Libraries"))
-            .child(views)
-            .into_any_element()
+            .child(back);
+        header = match page_kind {
+            PageKind::Folder(item)
+                if matches!(
+                    item.kind.as_str(),
+                    "Series" | "Season" | "BoxSet" | "MusicAlbum"
+                ) =>
+            {
+                let item = item.clone();
+                header.child(
+                    div()
+                        .w(relative(0.55))
+                        .min_w(px(480.))
+                        .child(self.render_overview(&item, false, None, cx)),
+                )
+            }
+            PageKind::Search(_) => header
+                .child(div().text_3xl().font_weight(FontWeight::BOLD).child(title))
+                .child(div().w(px(520.)).child(self.search_field.clone())),
+            _ => header.child(div().text_3xl().font_weight(FontWeight::BOLD).child(title)),
+        };
+        header.into_any_element()
     }
 
     fn render_grid(
@@ -1244,11 +1776,12 @@ impl JellyView {
     ) -> AnyElement {
         if items.is_empty() {
             return div()
-                .p(px(PAGE_PAD))
-                .child(status("Nothing here."))
+                .px(px(PAGE_PAD))
+                .child(ui::status("Nothing here."))
                 .into_any_element();
         }
-        let columns = grid_columns(&items, window.viewport_size().width.as_f32());
+        let columns = grid_columns(&items, content_width(window));
+        let wide = items.iter().any(Item::is_wide);
         let rows = items.len().div_ceil(columns);
 
         uniform_list(
@@ -1260,175 +1793,217 @@ impl JellyView {
                         let start = row * columns;
                         let end = (start + columns).min(items.len());
                         div()
-                            .px(px(PAGE_PAD))
-                            .pt(px(if row == 0 { PAGE_PAD } else { 0. }))
-                            .pb(px(GRID_GAP + 8.))
+                            .px(px(PAGE_PAD - 4.))
+                            .pt(px(4.))
+                            .pb(px(GRID_GAP))
                             .flex()
                             .gap(px(GRID_GAP))
-                            .children(
-                                (start..end).map(|ix| {
-                                    this.render_card(&items[ix], selected == Some(ix), cx)
-                                }),
-                            )
+                            .children((start..end).map(|ix| {
+                                this.render_card(&items[ix], wide, selected == Some(ix), false, cx)
+                            }))
                     })
                     .collect::<Vec<_>>()
             }),
         )
         .track_scroll(&scroll)
-        .size_full()
+        .flex_1()
+        .min_h_0()
         .into_any_element()
     }
 
-    fn render_detail(&mut self, item: Item, cx: &mut Context<Self>) -> AnyElement {
-        let image = self.image_path(&item, cx);
-        let wide = item.is_wide();
-        let (w, h) = if wide { (480., 270.) } else { (300., 450.) };
-
-        let mut meta = Vec::new();
-        if let Some(year) = item.production_year {
-            meta.push(year.to_string());
-        }
-        if let Some(ticks) = item.run_time_ticks {
-            let minutes = ticks / TICKS_PER_SECOND / 60;
-            if minutes > 0 {
-                meta.push(format!("{}h {:02}m", minutes / 60, minutes % 60));
-            }
-        }
-        if let Some(rating) = &item.official_rating {
-            meta.push(rating.clone());
-        }
-        if let Some(score) = item.community_rating {
-            meta.push(format!("★ {score:.1}"));
-        }
+    fn render_detail(
+        &mut self,
+        item: Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let backdrop = self.render_backdrop(Some(&item), window, cx);
         let resume_secs = item.resume_position_ticks() / TICKS_PER_SECOND;
-
-        let play_item = item.clone();
-        let restart_item = item.clone();
         let selected = self
             .stack
             .last()
-            .filter(|_| self.remote_active)
+            .filter(|_| self.remote_active && self.rail_focus.is_none())
             .map(|page| page.selected);
+        let viewport_h = window.viewport_size().height.as_f32();
+        let play_item = item.clone();
+        let restart_item = item.clone();
+        let buttons =
+            div()
+                .flex()
+                .gap_3()
+                .my_2()
+                .child(
+                    ui::pill_button(
+                        "play",
+                        Some(Icon::Play),
+                        if resume_secs > 0 {
+                            format!("Resume from {}", ui::format_time(resume_secs))
+                        } else {
+                            "Play".to_string()
+                        },
+                        ButtonStyle::Primary,
+                        selected == Some(0),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.play(&play_item, false, window, cx)
+                    })),
+                )
+                .when(resume_secs > 0, |this| {
+                    this.child(
+                        ui::pill_button(
+                            "restart",
+                            Some(Icon::Restart),
+                            "Play from start",
+                            ButtonStyle::Secondary,
+                            selected == Some(1),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.play(&restart_item, true, window, cx),
+                        )),
+                    )
+                });
+        let buttons = item.is_playable().then(|| buttons.into_any_element());
+        let overview = self.render_overview(&item, true, buttons, cx);
 
         div()
-            .id("detail")
             .size_full()
-            .overflow_y_scroll()
-            .p(px(PAGE_PAD))
-            .flex()
-            .gap_8()
+            .relative()
+            .children(backdrop)
             .child(
                 div()
-                    .flex_none()
-                    .w(px(w))
-                    .h(px(h))
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .bg(rgb(CARD_BG))
-                    .when_some(image, |this, path| {
-                        this.child(img(path).size_full().object_fit(ObjectFit::Cover))
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
+                    .id("detail")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .px(px(PAGE_PAD))
+                    .pt_6()
+                    .pb(px(PAGE_PAD))
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .child(ui::icon_button("back", Icon::Back).on_click(
+                        cx.listener(|this, _, window, cx| this.go_back(&Back, window, cx)),
+                    ))
+                    .child(div().flex_none().h(px((viewport_h * 0.28).max(80.))))
                     .child(
                         div()
-                            .text_3xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
-                            .child(item.name.clone()),
-                    )
-                    .when_some(
-                        item.subtitle().filter(|_| item.kind == "Episode"),
-                        |this, s| this.child(div().text_color(rgb(TEXT_DIM)).child(s)),
-                    )
-                    .when(!meta.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(TEXT_DIM))
-                                .child(meta.join("  ·  ")),
-                        )
-                    })
-                    .when(item.is_playable(), |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .gap_3()
-                                .my_2()
-                                .child(
-                                    button(
-                                        "play",
-                                        if resume_secs > 0 {
-                                            format!("▶ Resume from {}", format_time(resume_secs))
-                                        } else {
-                                            "▶ Play".to_string()
-                                        },
-                                        true,
-                                    )
-                                    .when(selected == Some(0), |b| b.border_color(rgb(TEXT)))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.play(&play_item, false, window, cx)
-                                        },
-                                    )),
-                                )
-                                .when(resume_secs > 0, |this| {
-                                    this.child(
-                                        button("restart", "Play from start", false)
-                                            .when(selected == Some(1), |b| {
-                                                b.border_color(rgb(TEXT))
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.play(&restart_item, true, window, cx)
-                                            })),
-                                    )
-                                }),
-                        )
-                    })
-                    .when_some(item.overview.clone(), |this, overview| {
-                        this.child(
-                            div()
-                                .max_w(px(760.))
-                                .text_color(rgb(TEXT))
-                                .line_height(relative(1.5))
-                                .child(overview),
-                        )
-                    }),
+                            .w(relative(0.55))
+                            .min_w(px(520.))
+                            .flex()
+                            .flex_col()
+                            .child(overview),
+                    ),
             )
             .into_any_element()
     }
 
     fn render_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(page) = self.stack.last() else {
-            return self.render_home(cx);
+            return self.render_home(window, cx);
         };
         let page_id = page.id;
+        let title = page.title();
         if let PageKind::Detail(item) = &page.kind {
             let item = item.clone();
-            return self.render_detail(item, cx);
+            return self.render_detail(item, window, cx);
         }
-        match &page.items {
+        let backdrop_item = match &page.kind {
+            PageKind::Folder(item) if !item.is_wide() => Some(item.clone()),
+            _ => None,
+        };
+        let selected = (self.remote_active && self.rail_focus.is_none()).then_some(page.selected);
+        let scroll = page.scroll.clone();
+        let body = match &page.items {
             Loadable::Loading => div()
-                .p(px(PAGE_PAD))
-                .child(status("Loading…"))
+                .px(px(PAGE_PAD))
+                .child(ui::status("Loading…"))
                 .into_any_element(),
             Loadable::Failed(err) => div()
-                .p(px(PAGE_PAD))
-                .child(error_status(err.clone()))
+                .px(px(PAGE_PAD))
+                .child(ui::error_status(err.clone()))
                 .into_any_element(),
+            Loadable::Loaded(items)
+                if items.is_empty()
+                    && matches!(page.kind, PageKind::Search(ref t) if t.is_empty()) =>
+            {
+                div()
+                    .px(px(PAGE_PAD))
+                    .child(ui::status("Type what you're looking for and press Enter."))
+                    .into_any_element()
+            }
             Loadable::Loaded(items) => {
                 let items = items.clone();
-                let selected = self.remote_active.then_some(page.selected);
-                let scroll = page.scroll.clone();
                 self.render_grid(page_id, items, selected, scroll, window, cx)
             }
-        }
+        };
+        // Re-borrow: the header needs the page kind, rendering needs &mut self.
+        let kind = match &self.stack.last().map(|p| &p.kind) {
+            Some(PageKind::Folder(item)) => PageKind::Folder(item.clone()),
+            Some(PageKind::Search(term)) => PageKind::Search(term.clone()),
+            Some(PageKind::Detail(item)) => PageKind::Detail(item.clone()),
+            None => unreachable!(),
+        };
+        let header = self.render_page_header(&kind, title, cx);
+        let backdrop = self.render_backdrop(backdrop_item.as_ref(), window, cx);
+
+        div()
+            .size_full()
+            .relative()
+            .children(backdrop)
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn render_now_playing(&self, np: &NowPlaying, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("now-playing")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0000_00eb))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(rgb(TEXT_DIM))
+                    .child("Now playing"),
+            )
+            .child(
+                div()
+                    .text_size(px(46.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child(np.title.clone()),
+            )
+            .when_some(np.decoder.clone(), |this, decoder| {
+                this.child(div().text_color(rgb(TEXT_DIM)).child(decoder))
+            })
+            .child(
+                div()
+                    .mt_4()
+                    .text_color(rgb(TEXT_DIM))
+                    .child("Press Back on the remote, or Esc in the player, to come back here."),
+            )
+            .child(
+                ui::pill_button(
+                    "stop-playback",
+                    None,
+                    "Stop playback",
+                    ButtonStyle::Secondary,
+                    false,
+                )
+                .mt_2()
+                .on_click(cx.listener(|this, _, _, cx| this.stop_playback(cx))),
+            )
     }
 }
 
@@ -1442,20 +2017,33 @@ impl Render for JellyView {
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::refresh))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .size_full()
             .relative()
-            .flex()
-            .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .text_base()
             .map(|this| {
                 if logged_in {
-                    let header = self.render_header(cx).into_any_element();
+                    let rail = self.render_rail(cx).into_any_element();
                     let page = self.render_page(window, cx);
-                    this.child(header).child(
-                        image_cache_root().child(div().flex_1().min_h_0().size_full().child(page)),
+                    this.child(
+                        gpui::image_cache(lru_image_cache("images", IMAGE_CACHE_ITEMS))
+                            .size_full()
+                            .flex()
+                            .child(rail)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(page),
+                            ),
                     )
+                    .when(self.account_menu, |this| {
+                        this.child(self.render_account_menu(cx))
+                    })
                 } else {
                     this.child(self.render_login(cx))
                 }
@@ -1470,21 +2058,20 @@ impl Render for JellyView {
                 this.child(
                     div()
                         .absolute()
-                        .bottom_4()
+                        .bottom_6()
                         .left_0()
                         .right_0()
                         .flex()
                         .justify_center()
                         .child(
                             div()
-                                .max_w(px(640.))
+                                .max_w(px(720.))
                                 .px_4()
-                                .py_2()
-                                .rounded_md()
+                                .py_3()
+                                .rounded_lg()
                                 .bg(rgb(if is_error { DANGER } else { HEADER_BG }))
                                 .border_1()
                                 .border_color(rgb(BORDER))
-                                .text_sm()
                                 .child(message),
                         ),
                 )
@@ -1492,80 +2079,19 @@ impl Render for JellyView {
     }
 }
 
-fn image_cache_root() -> gpui::ImageCacheElement {
-    gpui::image_cache(lru_image_cache("posters", IMAGE_CACHE_ITEMS))
-        .flex_1()
-        .min_h_0()
-        .w_full()
-}
-
-fn button(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    primary: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let (bg, hover) = if primary {
-        (ACCENT, ACCENT_HOVER)
-    } else {
-        (CARD_BG, BORDER)
-    };
-    div()
-        .id(id)
-        .flex_none()
-        .px_4()
-        .py_2()
-        .rounded_md()
-        .border_2()
-        .border_color(rgba(0x00000000))
-        .bg(rgb(bg))
-        .hover(move |s| s.bg(rgb(hover)))
-        .cursor_pointer()
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT))
-        .flex()
-        .justify_center()
-        .child(label.into())
-}
-
-fn section_title(text: &'static str) -> impl IntoElement {
-    div()
-        .text_lg()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT))
-        .child(text)
-}
-
-fn status(text: &'static str) -> impl IntoElement {
-    div().text_color(rgb(TEXT_DIM)).child(text)
-}
-
-fn error_status(text: SharedString) -> impl IntoElement {
-    div().text_color(rgb(DANGER)).child(text).child(
-        div()
-            .text_sm()
-            .text_color(rgb(TEXT_DIM))
-            .child("Press F5 to retry."),
-    )
-}
-
-fn format_time(total_secs: i64) -> String {
-    let (h, m, s) = (total_secs / 3600, (total_secs / 60) % 60, total_secs % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+/// Width of the page area right of the rail.
+fn content_width(window: &Window) -> f32 {
+    window.viewport_size().width.as_f32() - RAIL_W
 }
 
 /// Columns of a card grid, sized for the widest card shape present.
-fn grid_columns(items: &[Item], viewport_width: f32) -> usize {
+fn grid_columns(items: &[Item], content_width: f32) -> usize {
     let card_w = if items.iter().any(Item::is_wide) {
         WIDE_W
     } else {
         POSTER_W
     };
-    let available = viewport_width - 2. * PAGE_PAD;
+    let available = content_width - 2. * PAGE_PAD;
     (((available + GRID_GAP) / (card_w + GRID_GAP)).floor() as usize).max(1)
 }
 

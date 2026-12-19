@@ -5,6 +5,7 @@
 //! locally; the server never transcodes.
 
 mod app;
+mod assets;
 mod cec;
 mod config;
 mod hwdec;
@@ -14,6 +15,7 @@ mod net;
 mod player;
 mod text_field;
 mod theme;
+mod ui;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 
@@ -39,35 +41,37 @@ fn main() {
     let fullscreen = std::env::args().any(|arg| arg == "--fullscreen" || arg == "-f")
         || std::env::var("JELLYVIEW_FULLSCREEN").is_ok_and(|v| v == "1");
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        app::init(cx);
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            app::init(cx);
 
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(if fullscreen {
-                WindowBounds::Fullscreen(bounds)
-            } else {
-                WindowBounds::Windowed(bounds)
-            }),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Jellyview".into()),
+            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(if fullscreen {
+                    WindowBounds::Fullscreen(bounds)
+                } else {
+                    WindowBounds::Windowed(bounds)
+                }),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Jellyview".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("jellyview".into()),
+                window_min_size: Some(size(px(640.), px(400.))),
                 ..Default::default()
-            }),
-            app_id: Some("jellyview".into()),
-            window_min_size: Some(size(px(640.), px(400.))),
-            ..Default::default()
-        };
-        cx.open_window(options, |window, cx| {
-            cx.new(|cx| app::JellyView::new(window, cx))
-        })
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+            };
+            cx.open_window(options, |window, cx| {
+                cx.new(|cx| app::JellyView::new(window, cx))
+            })
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }
