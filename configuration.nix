@@ -104,10 +104,8 @@
       WLR_SCENE_DISABLE_DIRECT_SCANOUT = "1";
     };
   };
-  # Start Jellyview once the network is up (or NetworkManager gives up), or
-  # right after boot it can't resolve the server and shows an error.
-  systemd.services."cage-tty1".wants = ["network-online.target"];
-  systemd.services."cage-tty1".after = ["network-online.target"];
+  # No waiting for the network here: Jellyview shows a connecting screen until
+  # the server answers.
   # Restart the client if it crashes or is quit
   systemd.services."cage-tty1".serviceConfig = {
     Restart = "always";
@@ -194,6 +192,12 @@
   };
   # Keep the Wi-Fi from power-saving, which causes playback stutter
   networking.networkmanager.wifi.powersave = false;
+  # Jellyview finds Jellyfin servers by broadcasting to UDP port 7359. Their
+  # answers come from another address than the broadcast went to, so the
+  # firewall's connection tracking doesn't let them in by itself.
+  networking.firewall.extraCommands = ''
+    iptables -A nixos-fw -p udp --sport 7359 -j nixos-fw-accept
+  '';
   services.avahi = {
     enable = true;
     nssmdns4 = true;

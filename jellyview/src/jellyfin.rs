@@ -401,7 +401,7 @@ pub fn authenticate(
     device_id: &str,
 ) -> Result<Session> {
     let server = normalize_server_url(server)?;
-    let mut response = agent()
+    let response = agent()
         .post(format!("{server}/Users/AuthenticateByName"))
         .header("Authorization", auth_header(device_id, None))
         .send_json(serde_json::json!({ "Username": username, "Pw": password }))
@@ -409,6 +409,14 @@ pub fn authenticate(
             ureq::Error::StatusCode(401) => anyhow::anyhow!("Wrong username or password"),
             other => anyhow::Error::new(other).context(format!("Could not reach {server}")),
         })?;
+    session_from(response, server, device_id)
+}
+
+fn session_from(
+    mut response: ureq::http::Response<ureq::Body>,
+    server: String,
+    device_id: &str,
+) -> Result<Session> {
     let auth: AuthResponse = response
         .body_mut()
         .read_json()
@@ -420,6 +428,118 @@ pub fn authenticate(
         token: auth.access_token,
         device_id: device_id.to_string(),
     })
+}
+
+/// What a server says about itself without signing in.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ServerInfo {
+    pub server_name: String,
+    pub id: String,
+}
+
+/// Checks that `server` is a Jellyfin server that answers, with a short timeout.
+pub fn server_info(server: &str) -> Result<ServerInfo> {
+    let agent: Agent = Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .user_agent(format!("{CLIENT_NAME}/{CLIENT_VERSION}"))
+        .build()
+        .into();
+    agent
+        .get(format!("{server}/System/Info/Public"))
+        .call()
+        .with_context(|| format!("Could not reach {server}"))?
+        .body_mut()
+        .read_json()
+        .context("Unexpected response from server; is this a Jellyfin server?")
+}
+
+/// A Quick Connect request: the code the user approves, and the secret that
+/// then signs this device in.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct QuickConnect {
+    pub code: String,
+    pub secret: String,
+    pub authenticated: bool,
+}
+
+/// Whether the server has Quick Connect turned on (Dashboard -> General).
+pub fn quick_connect_enabled(server: &str) -> Result<bool> {
+    Ok(agent()
+        .get(format!("{server}/QuickConnect/Enabled"))
+        .call()?
+        .body_mut()
+        .read_json()?)
+}
+
+/// Starts a Quick Connect request; show its code to the user.
+pub fn quick_connect_start(server: &str, device_id: &str) -> Result<QuickConnect> {
+    Ok(agent()
+        .post(format!("{server}/QuickConnect/Initiate"))
+        .header("Authorization", auth_header(device_id, None))
+        .send_empty()?
+        .body_mut()
+        .read_json()?)
+}
+
+/// Whether the user has approved the request yet.
+pub fn quick_connect_approved(server: &str, device_id: &str, secret: &str) -> Result<bool> {
+    let state: QuickConnect = agent()
+        .get(format!("{server}/QuickConnect/Connect"))
+        .query("Secret", secret)
+        .header("Authorization", auth_header(device_id, None))
+        .call()?
+        .body_mut()
+        .read_json()?;
+    Ok(state.authenticated)
+}
+
+/// Signs in with an approved Quick Connect request.
+pub fn authenticate_quick_connect(server: &str, device_id: &str, secret: &str) -> Result<Session> {
+    let response = agent()
+        .post(format!("{server}/Users/AuthenticateWithQuickConnect"))
+        .header("Authorization", auth_header(device_id, None))
+        .send_json(serde_json::json!({ "Secret": secret }))?;
+    session_from(response, server.to_string(), device_id)
+}
+
+/// A server that answered on the local network.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct FoundServer {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+}
+
+/// Asks the local network for Jellyfin servers: they answer a UDP broadcast on
+/// port 7359. Servers in a container without host networking don't.
+pub fn discover(wait: Duration) -> Result<Vec<FoundServer>> {
+    use std::net::UdpSocket;
+    use std::time::Instant;
+
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    socket.set_broadcast(true)?;
+    socket.send_to(b"who is JellyfinServer?", "255.255.255.255:7359")?;
+    let deadline = Instant::now() + wait;
+    let mut found: Vec<FoundServer> = Vec::new();
+    let mut buf = [0u8; 2048];
+    while let Some(left) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+    {
+        socket.set_read_timeout(Some(left))?;
+        let Ok((len, _)) = socket.recv_from(&mut buf) else {
+            break;
+        };
+        if let Ok(server) = serde_json::from_slice::<FoundServer>(&buf[..len])
+            && !found.iter().any(|f| f.id == server.id)
+        {
+            found.push(server);
+        }
+    }
+    Ok(found)
 }
 
 impl Client {

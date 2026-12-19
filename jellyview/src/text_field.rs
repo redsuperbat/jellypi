@@ -9,7 +9,7 @@ use crate::theme;
 
 pub enum FieldEvent {
     Submit,
-    FocusNext { backwards: bool },
+    FocusNext,
     Changed,
 }
 
@@ -90,9 +90,7 @@ impl TextField {
                 cx.emit(FieldEvent::Changed);
             }
             "enter" => cx.emit(FieldEvent::Submit),
-            "tab" => cx.emit(FieldEvent::FocusNext {
-                backwards: mods.shift,
-            }),
+            "tab" => cx.emit(FieldEvent::FocusNext),
             "escape" => return,
             "v" if command => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {

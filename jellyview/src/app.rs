@@ -20,7 +20,7 @@ use gpui::{
     prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 
-use crate::assets::{Icon, LOGO};
+use crate::assets::Icon;
 use crate::backdrop;
 use crate::cec::{self, RemoteKey};
 use crate::config;
@@ -32,6 +32,10 @@ use crate::player::{self, PlayEvent};
 use crate::text_field::{FieldEvent, TextField};
 use crate::theme::*;
 use crate::ui::{self, ButtonStyle};
+
+mod sign_in;
+
+use sign_in::{LoginServer, QuickConnectState};
 
 actions!(jellyview, [Quit, Back, Refresh]);
 
@@ -255,6 +259,19 @@ pub struct JellyView {
     search_generation: usize,
     login_error: Option<SharedString>,
     logging_in: bool,
+    /// The server the sign-in screen signs in to; None while picking one.
+    login_server: Option<LoginServer>,
+    /// Servers that answered on the local network.
+    found_servers: Vec<jellyfin::FoundServer>,
+    /// Bumped whenever the sign-in screen moves on, which stops the server
+    /// search and Quick Connect of the step before.
+    login_generation: usize,
+    checking_server: bool,
+    quick_connect: QuickConnectState,
+    /// The remote's highlight on the sign-in screen.
+    login_selected: usize,
+    /// Signed in, but waiting for the server to answer, since then.
+    connecting: Option<Instant>,
 
     views: Loadable<Arc<Vec<Item>>>,
     home_rows: Vec<HomeRow>,
@@ -315,7 +332,7 @@ impl JellyView {
             |this, _, event: &FieldEvent, window, cx| match event {
                 FieldEvent::Changed => this.schedule_search(window, cx),
                 FieldEvent::Submit => this.search_now(cx),
-                FieldEvent::FocusNext { .. } => {}
+                FieldEvent::FocusNext => {}
             },
         ));
 
@@ -330,6 +347,13 @@ impl JellyView {
             search_generation: 0,
             login_error: None,
             logging_in: false,
+            login_server: None,
+            found_servers: Vec::new(),
+            login_generation: 0,
+            checking_server: false,
+            quick_connect: QuickConnectState::Starting,
+            login_selected: 0,
+            connecting: None,
             views: Loadable::Loading,
             home_rows: Vec::new(),
             home_pending: 0,
@@ -357,93 +381,15 @@ impl JellyView {
 
         if let Some(session) = saved {
             this.client = Some(Client::new(session));
-            this.load_home(window, cx);
+            this.connect(window, cx);
             window.focus(&focus_handle, cx);
         } else {
-            this.focus_first_empty_login_field(window, cx);
+            this.start_sign_in(window, cx);
         }
         this
     }
 
     // ---------------------------------------------------------------- login
-
-    fn on_login_field_event(
-        &mut self,
-        field: &Entity<TextField>,
-        event: &FieldEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            FieldEvent::Submit => self.submit_login(window, cx),
-            FieldEvent::FocusNext { backwards } => {
-                let fields = [&self.server_field, &self.user_field, &self.pass_field];
-                let ix = fields.iter().position(|f| *f == field).unwrap_or(0);
-                let next = if *backwards {
-                    ix + fields.len() - 1
-                } else {
-                    ix + 1
-                } % fields.len();
-                window.focus(&fields[next].focus_handle(cx), cx);
-            }
-            FieldEvent::Changed => {
-                if self.login_error.take().is_some() {
-                    cx.notify();
-                }
-            }
-        }
-    }
-
-    fn focus_first_empty_login_field(&self, window: &mut Window, cx: &mut App) {
-        let target = [&self.server_field, &self.user_field, &self.pass_field]
-            .into_iter()
-            .find(|f| f.read(cx).text().is_empty())
-            .unwrap_or(&self.pass_field);
-        window.focus(&target.focus_handle(cx), cx);
-    }
-
-    fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.logging_in {
-            return;
-        }
-        let server = self.server_field.read(cx).text().to_string();
-        let user = self.user_field.read(cx).text().trim().to_string();
-        let pass = self.pass_field.read(cx).text().to_string();
-        if user.is_empty() {
-            self.login_error = Some("Enter a username".into());
-            cx.notify();
-            return;
-        }
-
-        self.logging_in = true;
-        self.login_error = None;
-        cx.notify();
-
-        let device_id = config::device_id();
-        let rx = net::run(move || jellyfin::authenticate(&server, &user, &pass, &device_id));
-        cx.spawn_in(window, async move |this, cx| {
-            let result = rx.await.unwrap_or_else(|_| Err(anyhow!("login cancelled")));
-            this.update_in(cx, |this, window, cx| {
-                this.logging_in = false;
-                match result {
-                    Ok(session) => {
-                        if let Err(err) = config::save_session(&session) {
-                            log::warn!("could not save session: {err:#}");
-                        }
-                        this.pass_field.update(cx, |f, cx| f.clear(cx));
-                        this.client = Some(Client::new(session));
-                        this.stack.clear();
-                        this.load_home(window, cx);
-                        window.focus(&this.focus_handle, cx);
-                    }
-                    Err(err) => this.login_error = Some(format!("{err:#}").into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
 
     fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(client) = self.client.take() {
@@ -459,7 +405,8 @@ impl JellyView {
         self.account_menu = false;
         self.hovered = None;
         self.search_field.update(cx, |f, cx| f.clear(cx));
-        self.focus_first_empty_login_field(window, cx);
+        self.connecting = None;
+        self.start_sign_in(window, cx);
         cx.notify();
     }
 
@@ -769,6 +716,12 @@ impl JellyView {
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.client.is_none() {
+            if self.login_server.is_some() {
+                self.pick_server(window, cx);
+            }
+            return;
+        }
         self.account_menu = false;
         self.rail_focus = None;
         if self.stack.pop().is_some() {
@@ -1095,7 +1048,7 @@ impl JellyView {
             "enter" => RemoteKey::Select,
             _ => return,
         };
-        if self.client.is_some() && self.now_playing.is_none() {
+        if self.now_playing.is_none() {
             self.on_remote(key, window, cx);
             cx.stop_propagation();
         }
@@ -1119,7 +1072,10 @@ impl JellyView {
             return;
         }
         if self.client.is_none() {
-            return; // signing in needs a keyboard
+            return self.on_remote_sign_in(key, window, cx);
+        }
+        if self.connecting.is_some() {
+            return;
         }
         self.account_menu = false;
         let direction = match key {
@@ -1488,75 +1444,6 @@ impl JellyView {
     }
 
     // ----------------------------------------------------------- rendering
-
-    fn render_login(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = |text: &'static str| div().text_sm().text_color(rgb(TEXT_DIM)).child(text);
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(440.))
-                    .p_8()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .rounded_xl()
-                    .bg(rgb(HEADER_BG))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_center()
-                            .child(img(LOGO).w(px(105.)).h(px(128.))),
-                    )
-                    .child(
-                        div()
-                            .text_center()
-                            .text_3xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
-                            .child("Jellyview"),
-                    )
-                    .child(
-                        div()
-                            .text_center()
-                            .text_color(rgb(TEXT_DIM))
-                            .mb_2()
-                            .child("Sign in to your Jellyfin server"),
-                    )
-                    .child(label("Server"))
-                    .child(self.server_field.clone())
-                    .child(label("Username"))
-                    .child(self.user_field.clone())
-                    .child(label("Password"))
-                    .child(self.pass_field.clone())
-                    .when_some(self.login_error.clone(), |this, err| {
-                        this.child(div().text_sm().text_color(rgb(DANGER)).child(err))
-                    })
-                    .child(
-                        div().mt_3().flex().child(
-                            ui::pill_button(
-                                "login",
-                                None,
-                                if self.logging_in {
-                                    "Signing in…"
-                                } else {
-                                    "Sign in"
-                                },
-                                ButtonStyle::Primary,
-                                false,
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.submit_login(window, cx)),
-                            ),
-                        ),
-                    ),
-            )
-    }
 
     fn render_rail(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.current_rail_entry();
@@ -2529,7 +2416,9 @@ impl Render for JellyView {
             .text_color(rgb(TEXT))
             .text_base()
             .map(|this| {
-                if logged_in {
+                if let Some(since) = self.connecting.filter(|_| logged_in) {
+                    this.child(self.render_connecting(since))
+                } else if logged_in {
                     let rail = self.render_rail(cx).into_any_element();
                     let page = self.render_page(window, cx);
                     this.child(

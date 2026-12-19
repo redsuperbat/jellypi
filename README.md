@@ -25,7 +25,8 @@ controlled with the TV remote over HDMI-CEC.
    via **App Options → Content Repository → Edit → Use custom file**.
 2. Pick **Raspberry Pi 4** → **JellyPi**, and under **Customisation** add your Wi-Fi and SSH public
    key (for `ssh admin@jellypi.local`).
-3. Boot the Pi and sign in to your Jellyfin server on the TV.
+3. Boot the Pi. On the TV, pick your server (or type its address) and approve the Quick Connect
+   code from a Jellyfin app you're signed in to, or sign in with a password.
 
 ## Update
 
