@@ -31,6 +31,8 @@ pub enum RemoteKey {
     Stop,
     Rewind,
     FastForward,
+    /// A number button, 0 to 9.
+    Digit(u8),
 }
 
 impl RemoteKey {
@@ -45,6 +47,7 @@ impl RemoteKey {
             0x04 => Self::Right,
             0x09 => Self::Home, // Device Root Menu
             0x0d => Self::Back, // Exit; most remotes send it for Back/Return
+            0x20..=0x29 => Self::Digit(code - 0x20),
             0x44 | 0x60 => Self::Play,
             0x45 | 0x64 => Self::Stop,
             0x46 => Self::Pause,
@@ -381,6 +384,8 @@ mod tests {
         assert_eq!(RemoteKey::from_cec(0x00), Some(RemoteKey::Select));
         assert_eq!(RemoteKey::from_cec(0x01), Some(RemoteKey::Up));
         assert_eq!(RemoteKey::from_cec(0x0d), Some(RemoteKey::Back));
+        assert_eq!(RemoteKey::from_cec(0x20), Some(RemoteKey::Digit(0)));
+        assert_eq!(RemoteKey::from_cec(0x29), Some(RemoteKey::Digit(9)));
         // Volume stays with the TV.
         assert_eq!(RemoteKey::from_cec(0x41), None);
     }

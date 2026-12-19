@@ -18,6 +18,9 @@ pub struct TextField {
     text: String,
     placeholder: SharedString,
     masked: bool,
+    /// Draw the cursor even without focus, for text entered from elsewhere
+    /// (the on-screen keyboard).
+    always_caret: bool,
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
@@ -35,11 +38,17 @@ impl TextField {
             text: String::new(),
             placeholder: placeholder.into(),
             masked: false,
+            always_caret: false,
         }
     }
 
     pub fn masked(mut self) -> Self {
         self.masked = true;
+        self
+    }
+
+    pub fn always_caret(mut self) -> Self {
+        self.always_caret = true;
         self
     }
 
@@ -54,6 +63,16 @@ impl TextField {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.text.clear();
+        cx.notify();
+    }
+
+    pub fn push_str(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.text.push_str(text);
+        cx.notify();
+    }
+
+    pub fn backspace(&mut self, cx: &mut Context<Self>) {
+        self.text.pop();
         cx.notify();
     }
 
@@ -101,6 +120,7 @@ impl TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
+        let caret = focused || self.always_caret;
         let shown: SharedString = if self.masked {
             "•".repeat(self.text.chars().count()).into()
         } else {
@@ -133,7 +153,7 @@ impl Render for TextField {
             .when(!empty, |this| {
                 this.child(div().text_color(rgb(theme::TEXT)).child(shown))
             })
-            .when(focused, |this| {
+            .when(caret, |this| {
                 this.child(div().mx(px(1.)).w(px(2.)).h(px(20.)).bg(rgb(theme::ACCENT)))
             })
             .when(empty, |this| {

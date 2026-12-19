@@ -23,6 +23,13 @@ cargo run -- --fullscreen
 
 The session is stored in `~/.config/jellyview/session.json`.
 
+### Search
+
+The search page has an on-screen keyboard in a panel on the left, so the remote or a mouse is
+enough: pick letters with the arrows and OK (or click them), and the results on the right update
+as you type. Right from the keyboard's last column moves into the results, and Left from their
+first column comes back. The remote's number buttons type digits, and a keyboard works too.
+
 ### Playback
 
 Playback opens mpv fullscreen and resumes from your last position. Progress is reported to

@@ -70,6 +70,93 @@ const RAIL_SEARCH: usize = 0;
 const RAIL_HOME: usize = 1;
 const RAIL_LIBRARIES: usize = 2;
 
+/// A key on the search page's on-screen keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Key {
+    Char(char),
+    Space,
+    Delete,
+    Clear,
+}
+
+/// The on-screen keyboard in the search page's side panel, like Fladder's:
+/// a grid of six columns, letters then digits, with Space, Delete and Clear
+/// two columns wide each along the bottom.
+const KEY_COLUMNS: usize = 6;
+const CHAR_ROWS: [&str; 6] = ["abcdef", "ghijkl", "mnopqr", "stuvwx", "yz1234", "567890"];
+const ACTION_KEYS: [Key; 3] = [Key::Space, Key::Delete, Key::Clear];
+/// Columns an action key spans.
+const ACTION_SPAN: usize = KEY_COLUMNS / ACTION_KEYS.len();
+const CHAR_COUNT: usize = 6 * KEY_COLUMNS;
+const KEY_ROWS: usize = CHAR_ROWS.len() + 1;
+const KEY_COUNT: usize = CHAR_COUNT + ACTION_KEYS.len();
+/// Where the highlight starts on a new search page: the "a".
+const FIRST_LETTER: usize = 0;
+const KEY_SIZE: f32 = 52.;
+const KEY_GAP: f32 = 8.;
+const KEYBOARD_W: f32 = KEY_COLUMNS as f32 * (KEY_SIZE + KEY_GAP) - KEY_GAP;
+/// The search page's left panel: the field and the keyboard.
+const SEARCH_PANEL_W: f32 = KEYBOARD_W + 2. * PAGE_PAD;
+/// Wait this long after the last keypress before searching.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Key counts of the keyboard's rows.
+fn keyboard_rows() -> impl Iterator<Item = usize> {
+    CHAR_ROWS
+        .iter()
+        .map(|row| row.len())
+        .chain([ACTION_KEYS.len()])
+}
+
+/// The keyboard's keys in reading order.
+fn keys() -> impl Iterator<Item = Key> {
+    CHAR_ROWS
+        .iter()
+        .flat_map(|row| row.chars().map(Key::Char))
+        .chain(ACTION_KEYS)
+}
+
+/// The (row, column) cell where key `index` starts.
+fn key_cell(index: usize) -> (usize, usize) {
+    if index < CHAR_COUNT {
+        (index / KEY_COLUMNS, index % KEY_COLUMNS)
+    } else {
+        (CHAR_ROWS.len(), (index - CHAR_COUNT) * ACTION_SPAN)
+    }
+}
+
+/// The key covering cell (row, column).
+fn key_in_cell(row: usize, column: usize) -> usize {
+    if row < CHAR_ROWS.len() {
+        row * KEY_COLUMNS + column
+    } else {
+        CHAR_COUNT + column / ACTION_SPAN
+    }
+}
+
+/// Columns key `index` spans.
+fn key_span(index: usize) -> usize {
+    if index < CHAR_COUNT { 1 } else { ACTION_SPAN }
+}
+
+/// Where the highlight goes from key `index`; None when it leaves the
+/// keyboard to the left or right.
+fn step_key(index: usize, direction: Direction) -> Option<usize> {
+    let (row, column) = key_cell(index);
+    Some(match direction {
+        Direction::Left => key_in_cell(row, column.checked_sub(1)?),
+        Direction::Right => {
+            let next = column + key_span(index);
+            if next >= KEY_COLUMNS {
+                return None;
+            }
+            key_in_cell(row, next)
+        }
+        Direction::Up => key_in_cell(row.saturating_sub(1), column),
+        Direction::Down => key_in_cell((row + 1).min(KEY_ROWS - 1), column),
+    })
+}
+
 enum Loadable<T> {
     Loading,
     Loaded(T),
@@ -102,14 +189,24 @@ struct Page {
     /// The remote's highlight: index into the page's targets (see `nav_rows`).
     selected: usize,
     scroll: UniformListScrollHandle,
+    /// Counts loads, so a slow, older response can't replace a newer one.
+    load_generation: usize,
+    /// On the search page, the highlight's place on the other side: a result
+    /// while on the keyboard and a key while on the results.
+    aside: usize,
+}
+
+impl Page {
+    fn is_search(&self) -> bool {
+        matches!(self.kind, PageKind::Search(_))
+    }
 }
 
 impl Page {
     fn title(&self) -> SharedString {
         match &self.kind {
             PageKind::Folder(item) | PageKind::Detail(item) => item.name.clone().into(),
-            PageKind::Search(term) if term.is_empty() => "Search".into(),
-            PageKind::Search(term) => format!("Results for “{term}”").into(),
+            PageKind::Search(_) => "Search".into(),
         }
     }
 }
@@ -154,6 +251,8 @@ pub struct JellyView {
     user_field: Entity<TextField>,
     pass_field: Entity<TextField>,
     search_field: Entity<TextField>,
+    /// Bumped on every search keypress; a debounced search runs only if it is still current.
+    search_generation: usize,
     login_error: Option<SharedString>,
     logging_in: bool,
 
@@ -198,7 +297,8 @@ impl JellyView {
         });
         let user_field = cx.new(|cx| TextField::new("Username", cx).with_text(user_text));
         let pass_field = cx.new(|cx| TextField::new("Password", cx).masked());
-        let search_field = cx.new(|cx| TextField::new("Movies, shows, episodes…", cx));
+        let search_field =
+            cx.new(|cx| TextField::new("Movies, shows, episodes…", cx).always_caret());
 
         let mut subscriptions = Vec::new();
         for field in [&server_field, &user_field, &pass_field] {
@@ -207,13 +307,10 @@ impl JellyView {
         subscriptions.push(cx.subscribe_in(
             &search_field,
             window,
-            |this, field, event: &FieldEvent, window, cx| {
-                if let FieldEvent::Submit = event {
-                    let term = field.read(cx).text().trim().to_string();
-                    if !term.is_empty() {
-                        this.open_search(term, window, cx);
-                    }
-                }
+            |this, _, event: &FieldEvent, window, cx| match event {
+                FieldEvent::Changed => this.schedule_search(window, cx),
+                FieldEvent::Submit => this.search_now(cx),
+                FieldEvent::FocusNext { .. } => {}
             },
         ));
 
@@ -225,6 +322,7 @@ impl JellyView {
             user_field,
             pass_field,
             search_field,
+            search_generation: 0,
             login_error: None,
             logging_in: false,
             views: Loadable::Loading,
@@ -511,6 +609,8 @@ impl JellyView {
             items,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
+            load_generation: 0,
+            aside: 0,
         });
         self.account_menu = false;
         if let Some(fetch) = fetch {
@@ -523,11 +623,20 @@ impl JellyView {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let Some(page) = self.stack.iter_mut().find(|p| p.id == page_id) else {
+            return;
+        };
+        page.load_generation += 1;
+        let generation = page.load_generation;
         let rx = net::run(move || fetch(&client));
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or_else(|_| Err(anyhow!("cancelled")));
             this.update(cx, |this, cx| {
-                if let Some(page) = this.stack.iter_mut().find(|p| p.id == page_id) {
+                if let Some(page) = this
+                    .stack
+                    .iter_mut()
+                    .find(|p| p.id == page_id && p.load_generation == generation)
+                {
                     if let (PageKind::Detail(item), Ok(fresh)) = (&mut page.kind, &result)
                         && let Some(fresh) = fresh.first()
                     {
@@ -577,30 +686,79 @@ impl JellyView {
         self.open(view, window, cx);
     }
 
-    /// Opens the search page from the rail and puts the cursor in its field.
+    /// Opens the search page from the rail and puts the cursor in its field. A
+    /// term left from last time is searched again.
     fn open_search_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(
-            self.stack.last().map(|p| &p.kind),
-            Some(PageKind::Search(_))
-        ) {
+        if !self.stack.last().is_some_and(Page::is_search) {
             self.stack.clear();
             self.push_page(PageKind::Search(String::new()), None, cx);
+            if let Some(page) = self.stack.last_mut() {
+                page.selected = FIRST_LETTER;
+                page.aside = KEY_COUNT;
+            }
+            self.search_now(cx);
         }
         window.focus(&self.search_field.focus_handle(cx), cx);
     }
 
-    fn open_search(&mut self, term: String, window: &mut Window, cx: &mut Context<Self>) {
-        // Replace an existing search page instead of stacking them.
-        if matches!(
-            self.stack.last().map(|p| &p.kind),
-            Some(PageKind::Search(_))
-        ) {
-            self.stack.pop();
+    /// Types `key` into the search field and searches once typing pauses.
+    fn press_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_field.update(cx, |field, cx| match key {
+            Key::Char(c) => field.push_str(c.encode_utf8(&mut [0; 4]), cx),
+            Key::Space => field.push_str(" ", cx),
+            Key::Delete => field.backspace(cx),
+            Key::Clear => field.clear(cx),
+        });
+        self.schedule_search(window, cx);
+    }
+
+    fn schedule_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        let timer = cx.background_executor().timer(SEARCH_DEBOUNCE);
+        cx.spawn_in(window, async move |this, cx| {
+            timer.await;
+            this.update(cx, |this, cx| {
+                if this.search_generation == generation {
+                    this.search_now(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Searches for what is in the field, unless the results already show it.
+    /// The previous results stay up while the new ones load.
+    fn search_now(&mut self, cx: &mut Context<Self>) {
+        self.search_generation += 1;
+        let term = self.search_field.read(cx).text().trim().to_string();
+        let Some(page) = self.stack.last_mut().filter(|p| p.is_search()) else {
+            return;
+        };
+        let unchanged = matches!(&page.kind, PageKind::Search(t) if *t == term);
+        if unchanged && !matches!(page.items, Loadable::Failed(_)) {
+            return;
         }
-        let kind = PageKind::Search(term);
-        let fetch = Self::fetch_for(&kind);
-        self.push_page(kind, fetch, cx);
-        window.focus(&self.focus_handle, cx);
+        page.kind = PageKind::Search(term);
+        // New results: the highlight goes back to the keyboard and later enters
+        // the results at the first one.
+        if page.selected >= KEY_COUNT {
+            page.selected = page.aside;
+        }
+        page.aside = KEY_COUNT;
+        let Some(fetch) = Self::fetch_for(&page.kind) else {
+            page.load_generation += 1; // drop any search still running
+            page.items = Loadable::Loaded(Arc::new(Vec::new()));
+            cx.notify();
+            return;
+        };
+        if !matches!(&page.items, Loadable::Loaded(items) if !items.is_empty()) {
+            page.items = Loadable::Loading;
+        }
+        let id = page.id;
+        self.load_page(id, fetch, cx);
+        cx.notify();
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
@@ -865,10 +1023,31 @@ impl JellyView {
         .detach();
     }
 
-    /// Arrow keys and Enter on a keyboard work like the remote.
+    /// Arrow keys and Enter on a keyboard work like the remote. On the search
+    /// page, typing goes into the search field wherever the highlight is.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.platform || modifiers.alt || modifiers.shift {
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return;
+        }
+        if self.now_playing.is_none() && self.stack.last().is_some_and(Page::is_search) {
+            let key = match (event.keystroke.key.as_str(), &event.keystroke.key_char) {
+                ("backspace", _) => Some(Key::Delete),
+                (_, Some(ch)) if !ch.chars().any(char::is_control) => {
+                    self.search_field.update(cx, |f, cx| f.push_str(ch, cx));
+                    self.schedule_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.press_key(key, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if modifiers.shift {
             return;
         }
         let key = match event.keystroke.key.as_str() {
@@ -914,6 +1093,13 @@ impl JellyView {
             _ => None,
         };
         match key {
+            RemoteKey::Digit(digit) => {
+                if self.stack.last().is_some_and(Page::is_search) {
+                    let c = char::from_digit(digit.into(), 10).unwrap_or('0');
+                    self.press_key(Key::Char(c), window, cx);
+                }
+                return;
+            }
             RemoteKey::Back | RemoteKey::Stop => return self.go_back(&Back, window, cx),
             RemoteKey::Home => {
                 self.rail_focus = None;
@@ -972,7 +1158,7 @@ impl JellyView {
         self.remote_active = true;
         window.focus(&self.focus_handle, cx);
         if self.nav_rows(window).is_empty() {
-            // Nothing to highlight on the page (e.g. search): start in the rail.
+            // Nothing to highlight on the page: start in the rail.
             self.rail_focus = Some(self.current_rail_entry());
             cx.notify();
         } else {
@@ -1003,6 +1189,7 @@ impl JellyView {
                 RemoteKey::Stop => "stop",
                 RemoteKey::Rewind => "rewind",
                 RemoteKey::FastForward => "fastforward",
+                RemoteKey::Digit(_) => return,
                 RemoteKey::Home => unreachable!(),
             };
             if let Err(err) = player::remote_key(name) {
@@ -1018,6 +1205,7 @@ impl JellyView {
             RemoteKey::Right | RemoteKey::FastForward => &["seek", "30"],
             RemoteKey::Up => &["seek", "60"],
             RemoteKey::Down => &["seek", "-60"],
+            RemoteKey::Digit(_) => return,
             RemoteKey::Back | RemoteKey::Stop | RemoteKey::Home => {
                 self.stop_playback(cx);
                 return;
@@ -1083,6 +1271,14 @@ impl JellyView {
                     vec![1]
                 }
             }
+            Some(page) if page.is_search() => {
+                let mut rows: Vec<usize> = keyboard_rows().collect();
+                if let Loadable::Loaded(items) = &page.items {
+                    let width = width - SEARCH_PANEL_W;
+                    rows.extend(grid_rows(items.len(), grid_columns(items, width)));
+                }
+                rows
+            }
             Some(page) => match &page.items {
                 Loadable::Loaded(items) => {
                     grid_rows(items.len(), grid_columns(items, width)).collect()
@@ -1105,6 +1301,9 @@ impl JellyView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.stack.last().is_some_and(Page::is_search) {
+            return self.move_in_search(direction, window, cx);
+        }
         let rows = self.nav_rows(window);
         let current = self.selected();
         let at_left_edge = row_of(&rows, current).is_none_or(|(_, col)| col == 0);
@@ -1114,6 +1313,49 @@ impl JellyView {
             return;
         }
         let next = step(&rows, current, direction);
+        self.select(next, window, cx);
+    }
+
+    /// The search page has the keyboard on the left and the results on the
+    /// right; Left and Right cross between them, back to where the highlight was.
+    fn move_in_search(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.nav_rows(window);
+        let rail_entry = self.current_rail_entry();
+        let Some(page) = self.stack.last_mut() else {
+            return;
+        };
+        let current = page.selected;
+        let result_rows = &rows[KEY_ROWS.min(rows.len())..];
+        let has_results = !result_rows.is_empty();
+        let next = if current < KEY_COUNT {
+            match step_key(current, direction) {
+                Some(key) => key,
+                None if direction == Direction::Left => {
+                    self.rail_focus = Some(rail_entry);
+                    cx.notify();
+                    return;
+                }
+                None if has_results => {
+                    std::mem::swap(&mut page.selected, &mut page.aside);
+                    page.selected
+                }
+                None => current,
+            }
+        } else {
+            let result = current - KEY_COUNT;
+            let at_left_edge = row_of(result_rows, result).is_none_or(|(_, col)| col == 0);
+            if direction == Direction::Left && at_left_edge {
+                std::mem::swap(&mut page.selected, &mut page.aside);
+                page.selected
+            } else {
+                KEY_COUNT + step(result_rows, result, direction)
+            }
+        };
         self.select(next, window, cx);
     }
 
@@ -1136,7 +1378,12 @@ impl JellyView {
             }
             Some(page) => {
                 page.selected = index;
-                page.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                // The search page's first rows are the keyboard, above the grid.
+                let first_grid_row = if page.is_search() { KEY_ROWS } else { 0 };
+                if let Some(grid_row) = row.checked_sub(first_grid_row) {
+                    page.scroll
+                        .scroll_to_item(grid_row, ScrollStrategy::Nearest);
+                }
             }
         }
         cx.notify();
@@ -1167,8 +1414,17 @@ impl JellyView {
                 }
                 return;
             }
+            Some(page) if page.is_search() && index < KEY_COUNT => {
+                if let Some(key) = keys().nth(index) {
+                    self.press_key(key, window, cx);
+                }
+                return;
+            }
             Some(page) => match &page.items {
-                Loadable::Loaded(items) => items.get(index).cloned(),
+                Loadable::Loaded(items) => {
+                    let first_item = if page.is_search() { KEY_COUNT } else { 0 };
+                    items.get(index - first_item).cloned()
+                }
                 _ => None,
             },
         };
@@ -1784,12 +2040,57 @@ impl JellyView {
                         .child(self.render_overview(&item, false, None, cx)),
                 )
             }
-            PageKind::Search(_) => header
-                .child(div().text_3xl().font_weight(FontWeight::BOLD).child(title))
-                .child(div().w(px(520.)).child(self.search_field.clone())),
             _ => header.child(div().text_3xl().font_weight(FontWeight::BOLD).child(title)),
         };
         header.into_any_element()
+    }
+
+    /// The search page's on-screen keyboard; `selected` counts keys row by row.
+    fn render_keyboard(&self, selected: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
+        let mut all_keys = keys().enumerate();
+        let mut keyboard = div().flex().flex_col().gap(px(KEY_GAP));
+        for len in keyboard_rows() {
+            let mut row = div().flex().gap(px(KEY_GAP));
+            for (index, key) in all_keys.by_ref().take(len) {
+                let label: SharedString = match key {
+                    Key::Char(c) => c.to_uppercase().to_string().into(),
+                    Key::Space => "Space".into(),
+                    Key::Delete => "Delete".into(),
+                    Key::Clear => "Clear".into(),
+                };
+                let width = key_span(index) as f32 * (KEY_SIZE + KEY_GAP) - KEY_GAP;
+                let focused = selected == Some(index);
+                row = row.child(
+                    div()
+                        .id(ElementId::Name(format!("key-{index}").into()))
+                        .flex_none()
+                        .w(px(width))
+                        .h(px(KEY_SIZE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_lg()
+                        .border_2()
+                        .border_color(rgba(if focused {
+                            ui::with_alpha(FOCUS, 0xff)
+                        } else {
+                            0
+                        }))
+                        .bg(rgba(if focused { CHIP_HOVER } else { CHIP_BG }))
+                        .hover(|s| s.bg(rgba(CHIP_HOVER)))
+                        .cursor_pointer()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.press_key(key, window, cx)),
+                        ),
+                );
+            }
+            keyboard = keyboard.child(row);
+        }
+        keyboard.into_any_element()
     }
 
     fn render_grid(
@@ -1798,7 +2099,7 @@ impl JellyView {
         items: Arc<Vec<Item>>,
         selected: Option<usize>,
         scroll: UniformListScrollHandle,
-        window: &mut Window,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if items.is_empty() {
@@ -1807,7 +2108,7 @@ impl JellyView {
                 .child(ui::status("Nothing here."))
                 .into_any_element();
         }
-        let columns = grid_columns(&items, content_width(window));
+        let columns = grid_columns(&items, width);
         let wide = items.iter().any(Item::is_wide);
         let rows = items.len().div_ceil(columns);
 
@@ -1928,9 +2229,13 @@ impl JellyView {
         };
         let page_id = page.id;
         let title = page.title();
-        if let PageKind::Detail(item) = &page.kind {
-            let item = item.clone();
-            return self.render_detail(item, window, cx);
+        match &page.kind {
+            PageKind::Detail(item) => {
+                let item = item.clone();
+                return self.render_detail(item, window, cx);
+            }
+            PageKind::Search(_) => return self.render_search(window, cx),
+            PageKind::Folder(_) => {}
         }
         let backdrop_item = match &page.kind {
             PageKind::Folder(item) if !item.is_wide() => Some(item.clone()),
@@ -1947,18 +2252,10 @@ impl JellyView {
                 .px(px(PAGE_PAD))
                 .child(ui::error_status(err.clone()))
                 .into_any_element(),
-            Loadable::Loaded(items)
-                if items.is_empty()
-                    && matches!(page.kind, PageKind::Search(ref t) if t.is_empty()) =>
-            {
-                div()
-                    .px(px(PAGE_PAD))
-                    .child(ui::status("Type what you're looking for and press Enter."))
-                    .into_any_element()
-            }
             Loadable::Loaded(items) => {
                 let items = items.clone();
-                self.render_grid(page_id, items, selected, scroll, window, cx)
+                let width = content_width(window);
+                self.render_grid(page_id, items, selected, scroll, width, cx)
             }
         };
         // Re-borrow: the header needs the page kind, rendering needs &mut self.
@@ -1982,6 +2279,79 @@ impl JellyView {
                     .flex_col()
                     .child(header)
                     .child(body),
+            )
+            .into_any_element()
+    }
+
+    /// The search page: the field and the on-screen keyboard in a panel on the
+    /// left, the results filling the rest.
+    fn render_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(page) = self.stack.last() else {
+            return div().into_any_element();
+        };
+        let page_id = page.id;
+        let term = match &page.kind {
+            PageKind::Search(term) => term.clone(),
+            _ => String::new(),
+        };
+        let selected = (self.remote_active && self.rail_focus.is_none()).then_some(page.selected);
+        let scroll = page.scroll.clone();
+        let status = |message: SharedString| {
+            div()
+                .px(px(PAGE_PAD))
+                .child(ui::status(message))
+                .into_any_element()
+        };
+        let results = match &page.items {
+            Loadable::Loading => status("Searching…".into()),
+            Loadable::Failed(err) => div()
+                .px(px(PAGE_PAD))
+                .child(ui::error_status(err.clone()))
+                .into_any_element(),
+            Loadable::Loaded(items) if items.is_empty() && term.is_empty() => {
+                status("Pick letters with the remote or the mouse, or type on a keyboard.".into())
+            }
+            Loadable::Loaded(items) if items.is_empty() => {
+                status(format!("Nothing found for “{term}”.").into())
+            }
+            Loadable::Loaded(items) => {
+                let items = items.clone();
+                let width = content_width(window) - SEARCH_PANEL_W;
+                // The keyboard's keys come before the results.
+                let selected = selected.and_then(|s| s.checked_sub(KEY_COUNT));
+                self.render_grid(page_id, items, selected, scroll, width, cx)
+            }
+        };
+        let back = ui::icon_button("back", Icon::Back)
+            .on_click(cx.listener(|this, _, window, cx| this.go_back(&Back, window, cx)));
+
+        div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(SEARCH_PANEL_W))
+                    .h_full()
+                    .px(px(PAGE_PAD))
+                    .pt_6()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .bg(rgb(HEADER_BG))
+                    .child(back)
+                    .child(self.search_field.clone())
+                    .child(self.render_keyboard(selected, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pt_6()
+                    .flex()
+                    .flex_col()
+                    .child(results),
             )
             .into_any_element()
     }
@@ -2162,7 +2532,9 @@ fn step(rows: &[usize], index: usize, direction: Direction) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction::*, grid_rows, step};
+    use super::{
+        Direction::*, FIRST_LETTER, KEY_COUNT, Key, grid_rows, keyboard_rows, keys, step, step_key,
+    };
 
     #[test]
     fn grid_rows_fill_columns() {
@@ -2183,5 +2555,31 @@ mod tests {
         assert_eq!(step(&rows, 8, Down), 8);
         assert_eq!(step(&rows, 99, Up), 5); // stale index after a reload: clamps to 8 first
         assert_eq!(step(&[], 3, Down), 0);
+    }
+
+    #[test]
+    fn keyboard_layout_is_consistent() {
+        assert_eq!(keys().count(), KEY_COUNT);
+        assert_eq!(keyboard_rows().sum::<usize>(), KEY_COUNT);
+        assert_eq!(keys().nth(FIRST_LETTER), Some(Key::Char('a')));
+    }
+
+    #[test]
+    fn highlight_moves_over_keyboard() {
+        let key = |index: Option<usize>| index.and_then(|i| keys().nth(i));
+        let at = |c: char| keys().position(|k| k == Key::Char(c)).unwrap();
+        assert_eq!(key(step_key(at('a'), Right)), Some(Key::Char('b')));
+        assert_eq!(key(step_key(at('a'), Down)), Some(Key::Char('g')));
+        assert_eq!(step_key(at('a'), Left), None); // to the rail
+        assert_eq!(step_key(at('f'), Right), None); // to the results
+        // The bottom row's keys span two columns each.
+        assert_eq!(key(step_key(at('5'), Down)), Some(Key::Space));
+        assert_eq!(key(step_key(at('8'), Down)), Some(Key::Delete));
+        assert_eq!(key(step_key(at('0'), Down)), Some(Key::Clear));
+        let delete = keys().position(|k| k == Key::Delete).unwrap();
+        assert_eq!(key(step_key(delete, Up)), Some(Key::Char('7')));
+        assert_eq!(key(step_key(delete, Right)), Some(Key::Clear));
+        assert_eq!(key(step_key(delete, Down)), Some(Key::Delete));
+        assert_eq!(key(step_key(KEY_COUNT - 1, Right)), None);
     }
 }

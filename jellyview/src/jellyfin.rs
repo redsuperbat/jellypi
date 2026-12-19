@@ -535,10 +535,7 @@ impl Client {
                 ("searchTerm", term),
                 ("recursive", "true"),
                 ("limit", "60"),
-                (
-                    "includeItemTypes",
-                    "Movie,Series,Episode,MusicAlbum,Audio,BoxSet",
-                ),
+                ("includeItemTypes", "Movie,Series"),
                 ("fields", ITEM_FIELDS),
                 ("enableImageTypes", IMAGE_TYPES),
             ],
