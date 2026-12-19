@@ -168,6 +168,7 @@
   # Wi-Fi name and password live on the Pi, not in git. /etc/jellypi/wifi.env:
   #   WIFI_SSID="MyNetwork"
   #   WIFI_PSK="hunter2"
+  # Raspberry Pi Imager's Customisation step writes it (see jellypi-preseed below).
   networking.networkmanager = {
     enable = true;
     ensureProfiles = {
@@ -238,6 +239,24 @@
     KEYS
   '');
   security.sudo.wheelNeedsPassword = false;
+
+  # Wi-Fi and SSH keys from Raspberry Pi Imager's Customisation step, which it
+  # writes to rpi-preseed.toml on FIRMWARE when flashing from the manifest that
+  # CI publishes (.github/workflows/sd-image.yml). Applied once, at first boot.
+  systemd.services.jellypi-preseed = {
+    description = "Apply Raspberry Pi Imager settings from the FIRMWARE partition";
+    wantedBy = ["multi-user.target"];
+    before = ["NetworkManager-ensure-profiles.service"];
+    unitConfig.RequiresMountsFor = "/boot/firmware";
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = lib.getExe (pkgs.writeShellApplication {
+        name = "jellypi-preseed";
+        runtimeInputs = [pkgs.yq-go pkgs.jq];
+        text = builtins.readFile ./preseed.sh;
+      });
+    };
+  };
 
   # No passwords anywhere: tv is auto-logged in by cage, admin is SSH-key only.
   # Accounts come only from this config (drops the stock image's nixos user).

@@ -1,5 +1,6 @@
 # Builds a ready-to-flash SD card image for the Pi and publishes it as
-# jellypi.img.zst in the "sd-image" release. Runs next to build.yml (which fills
+# jellypi.img.zst in the "sd-image" release, with jellypi.rpi-imager-manifest,
+# which lists it in Raspberry Pi Imager (README: Install). Runs next to build.yml (which fills
 # the Nix binary cache); a newer push cancels a run still in progress, since
 # only the latest image is kept.
 name: SD card image
@@ -11,6 +12,7 @@ on:
       - flake.nix
       - flake.lock
       - configuration.nix
+      - preseed.sh
       - jellyview/Cargo.*
       - jellyview/package.nix
       - jellyview/src/**
@@ -54,20 +56,38 @@ jobs:
           zstd -dc image/sd-image/*.img.zst | zstd -19 -T0 --long=27 -o jellypi.img.zst
           ls -l image/sd-image/*.img.zst jellypi.img.zst
 
-      # Uploaded under a temporary name and renamed, so the download link only
-      # breaks for a moment, even if a newer push cancels this run mid-upload.
+      - name: Write the Imager manifest
+        run: |
+          repo=${{ github.server_url }}/${{ github.repository }}
+          ci/imager-manifest.sh jellypi.img.zst \
+            "$repo/releases/download/sd-image/jellypi.img.zst" "$repo" \
+            > jellypi.rpi-imager-manifest
+          cat jellypi.rpi-imager-manifest
+
+      # Both are uploaded under temporary names and then renamed, so the links
+      # only break for a moment, even if a newer push cancels this run
+      # mid-upload, and the manifest's checksums match the image again right
+      # after.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if ! gh release view sd-image > /dev/null 2>&1; then
             gh release create sd-image --latest=false --title "SD card image" \
-              --notes "jellypi.img.zst: the latest main, ready to flash to an SD card for a Raspberry Pi 4. Written by .github/workflows/sd-image.yml."
+              --notes "jellypi.img.zst: the latest main, ready to flash to an SD card for a Raspberry Pi 4. jellypi.rpi-imager-manifest lists it in Raspberry Pi Imager. Written by .github/workflows/sd-image.yml."
           fi
-          mv jellypi.img.zst jellypi-upload.img.zst
-          gh release delete-asset sd-image jellypi-upload.img.zst --yes 2> /dev/null || true
-          gh release upload sd-image jellypi-upload.img.zst
-          gh release delete-asset sd-image jellypi.img.zst --yes 2> /dev/null || true
-          id=$(gh api "repos/${{ github.repository }}/releases/tags/sd-image" \
-            -q '.assets[] | select(.name == "jellypi-upload.img.zst") | .id')
-          gh api -X PATCH "repos/${{ github.repository }}/releases/assets/$id" -f name=jellypi.img.zst > /dev/null
+          upload() {
+            mv "$1" "upload-$1"
+            gh release delete-asset sd-image "upload-$1" --yes 2> /dev/null || true
+            gh release upload sd-image "upload-$1"
+          }
+          rename() {
+            gh release delete-asset sd-image "$1" --yes 2> /dev/null || true
+            id=$(gh api "repos/${{ github.repository }}/releases/tags/sd-image" \
+              -q ".assets[] | select(.name == \"upload-$1\") | .id")
+            gh api -X PATCH "repos/${{ github.repository }}/releases/assets/$id" -f name="$1" > /dev/null
+          }
+          upload jellypi.img.zst
+          upload jellypi.rpi-imager-manifest
+          rename jellypi.img.zst
+          rename jellypi.rpi-imager-manifest

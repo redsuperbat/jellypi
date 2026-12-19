@@ -1,4 +1,5 @@
-//! Icons compiled into the binary, served to GPUI's `svg()` element.
+//! Icons and the logo, compiled into the binary and served to GPUI's `svg()`
+//! and `img()` elements.
 
 use std::borrow::Cow;
 
@@ -18,6 +19,9 @@ pub enum Icon {
     Search,
     Star,
 }
+
+/// The JellyPi logo (`logo/jellypi-256.png` at the repo root), for `img()`.
+pub const LOGO: &str = "logo.png";
 
 impl Icon {
     pub fn path(self) -> &'static str {
@@ -43,6 +47,7 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/restart.svg", include_bytes!("icons/restart.svg")),
     ("icons/search.svg", include_bytes!("icons/search.svg")),
     ("icons/star.svg", include_bytes!("icons/star.svg")),
+    (LOGO, include_bytes!("logo.png")),
 ];
 
 impl AssetSource for Assets {

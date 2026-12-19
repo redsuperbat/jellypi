@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo/jellypi-256.png" alt="JellyPi logo" width="160">
+</p>
+
 # jellypi
 
 A NixOS appliance for the Raspberry Pi 4 that boots straight into [Jellyview](jellyview/), a
@@ -17,13 +21,27 @@ are decoded on the CPU, which manages 1080p at best. Check what was detected wit
 ## Install
 
 1. Download
-   [`jellypi.img.zst`](https://github.com/redsuperbat/jellypi/releases/download/sd-image/jellypi.img.zst),
-   which CI builds from `main` (or build it with `nix build .#sdImage` on an aarch64-linux
-   builder), and flash it with Raspberry Pi Imager.
-2. Optional, for SSH: plug the card back into your computer, open the `FIRMWARE` drive and add
-   your public key (e.g. `~/.ssh/id_ed25519.pub`) to `authorized_keys`. It lets you log in as
-   `admin@jellypi.local`; the image itself trusts no keys.
-3. Boot the Pi on Ethernet and, on the TV, enter the server URL, username and password.
+   [`jellypi.rpi-imager-manifest`](https://github.com/redsuperbat/jellypi/releases/download/sd-image/jellypi.rpi-imager-manifest)
+   and open it in Raspberry Pi Imager (2.1 or newer): **App Options → Content Repository → Edit →
+   Use custom file**. Or start Imager with it:
+
+   ```sh
+   /Applications/Raspberry\ Pi\ Imager.app/Contents/MacOS/rpi-imager \
+     --repo https://github.com/redsuperbat/jellypi/releases/download/sd-image/jellypi.rpi-imager-manifest
+   ```
+
+2. Pick **Raspberry Pi 4** and **JellyPi**, then the card. Under **Customisation**, add your Wi-Fi
+   and, for SSH, your public key (e.g. `~/.ssh/id_ed25519.pub`). It lets you log in as
+   `admin@jellypi.local`; the image itself trusts no keys. Hostname, user, password and locale
+   are ignored. At first boot the Pi applies the settings and deletes the file Imager wrote them
+   to, `rpi-preseed.toml` on the card's `FIRMWARE` drive.
+3. Boot the Pi and, on the TV, enter the server URL, username and password.
+
+The manifest lists [`jellypi.img.zst`](https://github.com/redsuperbat/jellypi/releases/download/sd-image/jellypi.img.zst),
+which CI builds from `main` (or build it with `nix build .#sdImage` on an aarch64-linux builder).
+Flashed some other way, there is no customisation: boot on Ethernet, and add SSH keys by plugging
+the card into your computer and adding them to `authorized_keys` on the `FIRMWARE` drive. That
+file also works after Imager, to add or remove keys later.
 
 ## Update
 
@@ -40,8 +58,12 @@ and the workflow.
 
 ## Notes
 
+- **Logo:** `logo/jellypi.png` (882 px) with copies at 512, 256, 128 and 64 px. Raspberry Pi
+  Imager shows the 128 px one.
+
 - **Remote:** some TVs only forward remote keys over CEC after you pick the device in their
   input menu (on TCL: Option → T-Link → Setup → Guide menu). Unmapped keys are logged:
   `journalctl -u cage-tty1 | grep "TV remote"`.
 - **Wi-Fi:** the `home-wifi` profile reads `WIFI_SSID` and `WIFI_PSK` from
-  `/etc/jellypi/wifi.env` on the Pi. Keep that file out of git.
+  `/etc/jellypi/wifi.env` on the Pi, which Imager's Customisation writes (see Install). Keep that
+  file out of git. WPA3-only networks and networks without a password are not supported.

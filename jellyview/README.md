@@ -1,3 +1,5 @@
+<img src="../logo/jellypi-128.png" alt="JellyPi logo" width="64" align="right">
+
 # Jellyview
 
 A Jellyfin client written in Rust with [GPUI](https://gpui.rs). Browse libraries, continue

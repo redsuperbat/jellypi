@@ -20,7 +20,7 @@ use gpui::{
     prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 
-use crate::assets::Icon;
+use crate::assets::{Icon, LOGO};
 use crate::backdrop;
 use crate::cec::{self, RemoteKey};
 use crate::config;
@@ -1509,6 +1509,13 @@ impl JellyView {
                     .border_color(rgb(BORDER))
                     .child(
                         div()
+                            .flex()
+                            .justify_center()
+                            .child(img(LOGO).size(px(128.))),
+                    )
+                    .child(
+                        div()
+                            .text_center()
                             .text_3xl()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(TEXT))
@@ -1516,6 +1523,7 @@ impl JellyView {
                     )
                     .child(
                         div()
+                            .text_center()
                             .text_color(rgb(TEXT_DIM))
                             .mb_2()
                             .child("Sign in to your Jellyfin server"),
