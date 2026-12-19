@@ -1,0 +1,385 @@
+//! Minimal blocking Jellyfin REST client.
+//!
+//! All calls are blocking; the UI runs them on the worker pool in [`crate::net`].
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use ureq::Agent;
+
+const CLIENT_NAME: &str = "Jellyview";
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Jellyfin durations are in 100ns ticks.
+pub const TICKS_PER_SECOND: i64 = 10_000_000;
+
+/// A logged-in session, persisted between runs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub server: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub token: String,
+    pub device_id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UserData {
+    pub played: bool,
+    pub played_percentage: Option<f64>,
+    pub playback_position_ticks: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Item {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub is_folder: bool,
+    pub collection_type: Option<String>,
+    pub media_type: Option<String>,
+    pub overview: Option<String>,
+    pub production_year: Option<i32>,
+    pub run_time_ticks: Option<i64>,
+    pub series_name: Option<String>,
+    pub index_number: Option<i32>,
+    pub parent_index_number: Option<i32>,
+    pub community_rating: Option<f32>,
+    pub official_rating: Option<String>,
+    pub image_tags: HashMap<String, String>,
+    pub user_data: Option<UserData>,
+}
+
+impl Item {
+    pub fn primary_image_tag(&self) -> Option<&str> {
+        self.image_tags.get("Primary").map(String::as_str)
+    }
+
+    /// Something mpv can play directly (as opposed to a folder to browse into).
+    pub fn is_playable(&self) -> bool {
+        !self.is_folder && matches!(self.media_type.as_deref(), Some("Video") | Some("Audio"))
+    }
+
+    pub fn is_audio(&self) -> bool {
+        self.media_type.as_deref() == Some("Audio")
+    }
+
+    /// Episodes, libraries and loose videos use 16:9 thumbnails; everything else 2:3 posters.
+    pub fn is_wide(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "Episode" | "CollectionFolder" | "UserView" | "Video" | "TvChannel"
+        ) || (self.kind == "Folder" && self.collection_type.is_some())
+    }
+
+    pub fn resume_position_ticks(&self) -> i64 {
+        self.user_data
+            .as_ref()
+            .map(|d| d.playback_position_ticks)
+            .unwrap_or(0)
+    }
+
+    pub fn progress(&self) -> Option<f32> {
+        let data = self.user_data.as_ref()?;
+        if data.playback_position_ticks > 0 {
+            let total = self.run_time_ticks.filter(|t| *t > 0)?;
+            Some((data.playback_position_ticks as f64 / total as f64).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        }
+    }
+
+    /// Secondary line shown under a card: "S1:E3 · Series" for episodes, the year for films.
+    pub fn subtitle(&self) -> Option<String> {
+        match self.kind.as_str() {
+            "Episode" => {
+                let mut parts = Vec::new();
+                if let (Some(s), Some(e)) = (self.parent_index_number, self.index_number) {
+                    parts.push(format!("S{s}:E{e}"));
+                }
+                if let Some(series) = &self.series_name {
+                    parts.push(series.clone());
+                }
+                (!parts.is_empty()).then(|| parts.join(" · "))
+            }
+            _ => self.production_year.map(|y| y.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ItemsResponse {
+    items: Vec<Item>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AuthResponse {
+    user: AuthUser,
+    access_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AuthUser {
+    id: String,
+    name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaybackReport {
+    pub item_id: String,
+    pub position_ticks: i64,
+    pub paused: bool,
+}
+
+/// Fields requested for every item listing.
+const ITEM_FIELDS: &str = "Overview,PrimaryImageAspectRatio,MediaSourceCount";
+
+#[derive(Clone)]
+pub struct Client {
+    agent: Agent,
+    pub session: Session,
+}
+
+fn agent() -> Agent {
+    Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .user_agent(format!("{CLIENT_NAME}/{CLIENT_VERSION}"))
+        .build()
+        .into()
+}
+
+fn auth_header(device_id: &str, token: Option<&str>) -> String {
+    let device = std::env::consts::OS;
+    let mut header = format!(
+        r#"MediaBrowser Client="{CLIENT_NAME}", Device="{device}", DeviceId="{device_id}", Version="{CLIENT_VERSION}""#
+    );
+    if let Some(token) = token {
+        header.push_str(&format!(r#", Token="{token}""#));
+    }
+    header
+}
+
+/// Accepts "jellyfin.local:8096", "http://host/jellyfin/" etc.
+pub fn normalize_server_url(input: &str) -> Result<String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("Enter a server address");
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("http://{trimmed}"))
+    }
+}
+
+/// Logs in with a username and password and returns a new session.
+pub fn authenticate(
+    server: &str,
+    username: &str,
+    password: &str,
+    device_id: &str,
+) -> Result<Session> {
+    let server = normalize_server_url(server)?;
+    let mut response = agent()
+        .post(format!("{server}/Users/AuthenticateByName"))
+        .header("Authorization", auth_header(device_id, None))
+        .send_json(serde_json::json!({ "Username": username, "Pw": password }))
+        .map_err(|err| match err {
+            ureq::Error::StatusCode(401) => anyhow::anyhow!("Wrong username or password"),
+            other => anyhow::Error::new(other).context(format!("Could not reach {server}")),
+        })?;
+    let auth: AuthResponse = response
+        .body_mut()
+        .read_json()
+        .context("Unexpected response from server; is this a Jellyfin server?")?;
+    Ok(Session {
+        server,
+        user_id: auth.user.id,
+        user_name: auth.user.name,
+        token: auth.access_token,
+        device_id: device_id.to_string(),
+    })
+}
+
+impl Client {
+    pub fn new(session: Session) -> Self {
+        Self {
+            agent: agent(),
+            session,
+        }
+    }
+
+    fn get_items(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Item>> {
+        let s = &self.session;
+        let mut request = self
+            .agent
+            .get(format!("{}{path}", s.server))
+            .header("Authorization", auth_header(&s.device_id, Some(&s.token)));
+        for (key, value) in query {
+            request = request.query(*key, *value);
+        }
+        let mut response = request
+            .call()
+            .with_context(|| format!("GET {path} failed"))?;
+        let body: ItemsResponse = response.body_mut().read_json()?;
+        Ok(body.items)
+    }
+
+    /// The user's libraries (Movies, Shows, Music, ...).
+    pub fn views(&self) -> Result<Vec<Item>> {
+        self.get_items("/UserViews", &[("userId", &self.session.user_id)])
+    }
+
+    /// Partially watched items.
+    pub fn resume(&self) -> Result<Vec<Item>> {
+        self.get_items(
+            "/UserItems/Resume",
+            &[
+                ("userId", &self.session.user_id),
+                ("limit", "24"),
+                ("fields", ITEM_FIELDS),
+                ("mediaTypes", "Video"),
+                ("enableImageTypes", "Primary"),
+            ],
+        )
+    }
+
+    /// Children of a library, series, season, box set or folder.
+    pub fn children(&self, parent_id: &str) -> Result<Vec<Item>> {
+        self.get_items(
+            "/Items",
+            &[
+                ("userId", &self.session.user_id),
+                ("parentId", parent_id),
+                ("sortBy", "ParentIndexNumber,IndexNumber,SortName"),
+                ("sortOrder", "Ascending"),
+                ("fields", ITEM_FIELDS),
+                ("enableImageTypes", "Primary"),
+                ("imageTypeLimit", "1"),
+            ],
+        )
+    }
+
+    pub fn search(&self, term: &str) -> Result<Vec<Item>> {
+        self.get_items(
+            "/Items",
+            &[
+                ("userId", &self.session.user_id),
+                ("searchTerm", term),
+                ("recursive", "true"),
+                ("limit", "60"),
+                (
+                    "includeItemTypes",
+                    "Movie,Series,Episode,MusicAlbum,Audio,BoxSet",
+                ),
+                ("fields", ITEM_FIELDS),
+                ("enableImageTypes", "Primary"),
+            ],
+        )
+    }
+
+    /// Downloads an item's primary image (scaled server-side) to `dest`.
+    pub fn download_primary_image(
+        &self,
+        item_id: &str,
+        tag: &str,
+        max_height: u32,
+        dest: &Path,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/Items/{item_id}/Images/Primary?fillHeight={max_height}&quality=85&format=Jpg&tag={tag}",
+            self.session.server
+        );
+        let mut response = self.agent.get(&url).call()?;
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(16 * 1024 * 1024)
+            .read_to_vec()?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Write atomically so a half-downloaded file is never decoded.
+        let tmp = dest.with_extension("part");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
+    }
+
+    /// The original file, streamed as-is. The player decodes it; the server never
+    /// transcodes.
+    pub fn stream_url(&self, item: &Item) -> String {
+        let s = &self.session;
+        let kind = if item.is_audio() { "Audio" } else { "Videos" };
+        let id = urlencoding::encode(&item.id);
+        format!(
+            "{}/{kind}/{id}/stream?static=true&mediaSourceId={id}&api_key={}",
+            s.server,
+            urlencoding::encode(&s.token)
+        )
+    }
+
+    /// Fetches one item fresh (e.g. to update its resume position after playback).
+    pub fn item(&self, id: &str) -> Result<Vec<Item>> {
+        self.get_items(
+            "/Items",
+            &[
+                ("userId", &self.session.user_id),
+                ("ids", id),
+                ("fields", ITEM_FIELDS),
+                ("enableImageTypes", "Primary"),
+            ],
+        )
+    }
+
+    /// Reports playback state so resume points and "played" marks stay in sync.
+    /// `event` is "" (started), "/Progress" or "/Stopped".
+    pub fn report_playback(&self, event: &str, report: &PlaybackReport) {
+        let s = &self.session;
+        let body = serde_json::json!({
+            "ItemId": report.item_id,
+            "MediaSourceId": report.item_id,
+            "PositionTicks": report.position_ticks,
+            "PlayMethod": "DirectPlay",
+            "CanSeek": true,
+            "IsPaused": report.paused,
+        });
+        let result = self
+            .agent
+            .post(format!("{}/Sessions/Playing{event}", s.server))
+            .header("Authorization", auth_header(&s.device_id, Some(&s.token)))
+            .send_json(body);
+        if let Err(err) = result {
+            log::warn!("playback report {event:?} failed: {err}");
+        }
+    }
+
+    /// Best-effort: tells the server the session token is no longer needed.
+    pub fn logout(&self) {
+        let s = &self.session;
+        let _ = self
+            .agent
+            .post(format!("{}/Sessions/Logout", s.server))
+            .header("Authorization", auth_header(&s.device_id, Some(&s.token)))
+            .send_empty();
+    }
+}
+
+/// True when the server rejected our access token.
+pub fn is_unauthorized(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        matches!(
+            e.downcast_ref::<ureq::Error>(),
+            Some(ureq::Error::StatusCode(401))
+        )
+    })
+}

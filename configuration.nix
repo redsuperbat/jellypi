@@ -9,25 +9,104 @@
   # The base SD image enables ZFS; not needed here and slows builds
   boot.supportedFilesystems.zfs = lib.mkForce false;
 
-  # --- Kiosk: boot straight into a Jellyfin client, nothing else ---
-  # Fladder's video player links the unfree MDK SDK.
-  nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) ["mdk-sdk"];
+  # --- Raspberry Pi 4 boot, firmware and video decoding ---
+  # nixos-raspberrypi (see flake.nix) provides the Raspberry Pi kernel, which has
+  # the Pi 4's hardware decoders: HEVC up to 4Kp60 10-bit (rpi-hevc-dec, V4L2
+  # request API) and H.264 up to 1080p (bcm2835-codec, V4L2 M2M). The mainline
+  # kernel has neither.
+  hardware.raspberry-pi.config.all = {
+    dt-overlays.vc4-kms-v3d.enable = true;
+    # The 3.5 mm jack; HDMI audio comes from vc4 (see below).
+    base-dt-params.audio = {
+      enable = true;
+      value = lib.mkForce "off";
+    };
+  };
+
+  # Contiguous memory for the decoders and display: 4K HEVC needs hundreds of MB.
+  # Set on the command line, not with the overlay's cma-512 parameter: that one is
+  # limited to the lowest 768 MB, where U-Boot's kernel, initrd and device tree
+  # leave no 512 MB gap, so the kernel falls back to 32 MB and HEVC fails.
+  boot.kernelParams = ["cma=512M"];
+
+  # Install only the Pi 4's firmware files. The full set for every Pi model does
+  # not fit the 30 MB FIRMWARE partition of SD cards flashed from the old image.
+  boot.loader.raspberry-pi.firmwarePackage = pkgs.runCommand "raspberrypifw-pi4" {} ''
+    src=${pkgs.raspberrypifw}/share/raspberrypi/boot
+    dst=$out/share/raspberrypi/boot
+    mkdir -p $dst
+    cp -r $src/overlays $dst/
+    cp $src/bootcode.bin $src/bcm2711-*.dtb $src/start4*.elf $src/fixup4*.dat $dst/
+  '';
+
+  nixpkgs.overlays = [
+    (final: prev: {
+      # mpv linked against Raspberry Pi's FFmpeg (prebuilt in the nixos-raspberrypi
+      # cache). Its v4l2-request hwaccel is the only way to drive the HEVC decoder,
+      # and its v4l2m2m H.264 decoder hands frames over without a copy.
+      # Only Wayland output is needed under cage; the rest is trimmed so the Pi
+      # has less to build.
+      mpv-rpi = (prev.mpv-unwrapped.override {
+        ffmpeg = final.rpi.ffmpeg;
+        x11Support = false;
+        vaapiSupport = false;
+        vdpauSupport = false;
+        vapoursynthSupport = false;
+        sdl2Support = false;
+        cacaSupport = false;
+        sixelSupport = false;
+        openalSupport = false;
+        jackaudioSupport = false;
+        cddaSupport = false;
+        dvdnavSupport = false;
+        bluraySupport = false;
+        dvbinSupport = false;
+      }).overrideAttrs (old: {
+        # nixpkgs only links libGL (EGL) when X11 is on. mpv needs EGL to render on
+        # the Pi: Mesa's Vulkan driver can't open mpv's output under cage, and the
+        # decoders' DRM PRIME frames are imported through EGL.
+        buildInputs = old.buildInputs ++ [final.libGL];
+      });
+      jellyview = final.callPackage ./jellyview/package.nix {
+        # The player is passed at runtime (JELLYVIEW_PLAYER below), so rebuilding
+        # mpv doesn't rebuild Jellyview.
+        mpv = null;
+        # GPUI needs a newer Rust than nixpkgs 26.05's (prebuilt, from rust-overlay).
+        rustPlatform = let
+          rust = final.rust-bin.stable.latest.minimal;
+        in
+          final.makeRustPlatform {
+            cargo = rust;
+            rustc = rust;
+          };
+      };
+    })
+  ];
+
+  # --- Kiosk: boot straight into Jellyview, nothing else ---
   users.users.tv = {
     isNormalUser = true;
-    extraGroups = ["video" "audio" "input"];
+    # video: /dev/video* decoders, /dev/media* and /dev/dma_heap/* buffers
+    extraGroups = ["video" "render" "audio" "input"];
   };
 
   services.cage = {
     enable = true;
     user = "tv";
-    # Alternatives: "${lib.getExe pkgs.jellyfin-desktop} --tv --fullscreen" (official
-    # web UI, built-in CEC remote support, but CPU-heavy on a Pi 4)
-    program = lib.getExe pkgs.fladder;
+    program = "${lib.getExe pkgs.jellyview} --fullscreen";
+    environment = {
+      RUST_LOG = "jellyview=info";
+      JELLYVIEW_PLAYER = lib.getExe pkgs.mpv-rpi;
+    };
   };
   # Restart the client if it crashes or is quit
   systemd.services."cage-tty1".serviceConfig.Restart = "always";
 
   hardware.graphics.enable = true;
+  fonts.enableDefaultPackages = true; # GPUI renders text with fontconfig fonts
+
+  # Headroom for the 4 GB Pi, e.g. when building Jellyview (Rust) on it.
+  zramSwap.enable = true;
 
   # HDMI audio. Drop the 3.5 mm jack driver, otherwise WirePlumber picks it as
   # the default sink over HDMI. Full volume: the TV remote controls loudness.
@@ -43,9 +122,10 @@
   };
 
   # --- TV remote over HDMI-CEC ---
-  # jellyfin-desktop is built with libcec input. The vc4 KMS driver exposes
-  # /dev/cec0; let the tv user open it. libcec/v4l-utils are for debugging.
-  environment.systemPackages = [pkgs.libcec pkgs.v4l-utils];
+  # The vc4 KMS driver exposes /dev/cec0; let the tv user open it.
+  # Debugging over SSH: `jellyview --check-hwdec`, `v4l2-ctl --list-devices`,
+  # `cec-ctl -d /dev/cec0 --monitor`.
+  environment.systemPackages = [pkgs.jellyview pkgs.mpv-rpi pkgs.libcec pkgs.v4l-utils];
   services.udev.extraRules = ''
     KERNEL=="cec[0-9]*", GROUP="video", MODE="0660"
   '';
