@@ -451,17 +451,6 @@ local function render()
         out[#out + 1] = s
     end
 
-    -- Bottom scrim: a fade to black behind the controls. ASS has no gradients, so
-    -- it is drawn as bands of rising opacity. They don't overlap: each pixel is
-    -- covered once, which the Pi's GPU can afford on every video frame.
-    local scrim, bands, darkest = 520, 26, 0.84
-    for i = 0, bands - 1 do
-        local y1 = math.floor(H - scrim + i * scrim / bands)
-        local y2 = math.floor(H - scrim + (i + 1) * scrim / bands)
-        local want = darkest * ((i + 0.5) / bands) ^ 1.6
-        add(shape(BLACK, math.floor(255 * (1 - want) + 0.5), rect(0, y1, W, y2 - y1)))
-    end
-
     -- Title block.
     local title = opts.title ~= "" and opts.title or mp.get_property("media-title", "")
     local max_chars = math.floor((W - 2 * pad - 360) / 27)
