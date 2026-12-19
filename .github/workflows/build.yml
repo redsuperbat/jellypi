@@ -2,8 +2,10 @@
 # as a Nix binary cache in the "nix-cache" release, so deploying doesn't compile
 # them on the Pi. The Pi (configuration.nix) and the flake list this cache.
 #
-# Jellyview's dependencies are a separate package (crane), so a change to
-# Jellyview's own code downloads them from the cache instead of recompiling.
+# Jellyview's dependencies are a separate package (crane), kept between runs in
+# the GitHub Actions cache, so a change to Jellyview's own code only recompiles
+# Jellyview. (Not in the release: with the crate sources it references it is
+# ~500 store paths, and a release holds at most 1000 files.)
 name: Build for the Pi
 
 on:
@@ -27,6 +29,7 @@ concurrency:
 
 permissions:
   contents: write # upload release assets
+  actions: write # delete outdated Actions caches
 
 jobs:
   build:
@@ -41,11 +44,27 @@ jobs:
             extra-substituters = https://nixos-raspberrypi.cachix.org https://github.com/${{ github.repository }}/releases/download/nix-cache
             extra-trusted-public-keys = nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI= jellypi-github-1:ejbt6Qaupc2+1geFpfqxGb4TD0VGC5sYPpCVJZjGC0c=
 
+      # Restores the Nix store of the last run with the same dependencies, and
+      # saves a new one when they changed.
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'jellyview/Cargo.toml', 'jellyview/Cargo.lock', 'jellyview/package.nix') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+          # Keep only what the out-link below roots: the compiled dependencies
+          # and their crate sources.
+          gc-max-store-size-linux: 1G
+          purge: true
+          purge-prefixes: nix-${{ runner.os }}-${{ runner.arch }}-
+          purge-created: 0
+          purge-primary-key: never
+
       - name: Build
-        run: nix build --no-link --print-build-logs .#jellyview-deps .#jellyview .#mpv-rpi
+        run: |
+          nix build --print-build-logs --out-link deps .#jellyview-deps
+          nix build --print-build-logs --no-link .#jellyview .#mpv-rpi
 
       - name: Publish to the cache
         env:
           GH_TOKEN: ${{ github.token }}
           NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
-        run: ci/publish-cache.sh .#jellyview-deps .#jellyview .#mpv-rpi
+        run: ci/publish-cache.sh .#jellyview .#mpv-rpi

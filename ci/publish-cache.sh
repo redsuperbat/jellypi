@@ -38,6 +38,11 @@ nix path-info --json --recursive "$@" |
   sort > "$work/closure"
 awk '$4 == "ours" {print $1}' "$work/closure" > "$work/wanted"
 echo "Paths for the cache: $(wc -l < "$work/wanted")"
+# A release holds at most 1000 files, two per path. Stop before half-uploading.
+if [ "$(wc -l < "$work/wanted")" -gt 450 ]; then
+  echo "Too many paths for one release; aborting." >&2
+  exit 1
+fi
 
 gh release view "$tag" --json assets --jq '.assets[].name' | sort > "$work/assets"
 
