@@ -7,7 +7,8 @@
 --     into the controls.
 --   * In the controls: arrows move between the seek bar and the buttons, OK
 --     presses. On the seek bar Left/Right seek.
---   * Audio and subtitle menus list the file's tracks; Back closes them.
+--   * Audio and subtitle menus list the file's tracks; Back closes them. The
+--     subtitle menu can search the server's subtitle providers for more.
 --   * Back (outside a menu) and Stop end playback.
 --
 -- Jellyview sends the remote's buttons as `script-message jellyview-key <key>`
@@ -19,6 +20,7 @@
 --   jellyview-subtitle  the line above it, e.g. "S1:E3 · Series"
 --   jellyview-subs      JSON list of the server's external subtitle files:
 --                       [{"url": ..., "title": ..., "lang": ...}]
+--   jellyview-sublang   preferred subtitle language, first in the search list
 --
 -- Drawing is kept cheap for the Pi: every shape covers its own pixels only (no
 -- stacked layers), and the controller redraws once a second unless something
@@ -35,6 +37,8 @@ local opts = {
     title = "",
     subtitle = "",
     subs = "",
+    -- Preferred subtitle language (ISO 639-2), listed first when searching.
+    sublang = "",
     -- Seconds the controls stay up after the last action.
     timeout = 5,
     -- Font for all text; empty uses mpv's --osd-font.
@@ -65,7 +69,7 @@ local focus = nil
 local hover, mouse = nil, nil
 -- Seek bar being dragged with the mouse.
 local dragging = false
--- Open track menu: { kind = "audio"|"sub", items = {...}, index = n, top = n }.
+-- Open menu, see show_menu.
 local menu = nil
 
 ---------------------------------------------------------------- drawing helpers
@@ -287,7 +291,7 @@ for i, b in ipairs(BUTTONS) do
     BUTTON_INDEX[b.id] = i
 end
 
-local MENU_ROW, MENU_ROWS, MENU_WIDTH, MENU_HEADER = 64, 8, 780, 92
+local MENU_ROW, MENU_ROWS, MENU_WIDTH, MENU_WIDE, MENU_HEADER = 64, 8, 780, 1240, 92
 
 -- Positions of everything, shared by drawing and the mouse.
 local function layout()
@@ -311,8 +315,9 @@ local function layout()
     if menu then
         local rows = math.min(#menu.items, MENU_ROWS)
         local h = MENU_HEADER + rows * MENU_ROW + 24
-        L.menu = { x = (W - MENU_WIDTH) / 2, y = math.max(60, (H - 300 - h) / 2 + 40),
-            w = MENU_WIDTH, h = h, rows = rows }
+        local w = menu.wide and MENU_WIDE or MENU_WIDTH
+        L.menu = { x = (W - w) / 2, y = math.max(60, (H - 300 - h) / 2 + 40),
+            w = w, h = h, rows = rows }
     end
     return L
 end
@@ -390,7 +395,7 @@ end
 local function draw_menu(add, L)
     local M = L.menu
     add(shape(BLACK, 0x26, rounded(M.x, M.y, M.w, M.h, 24)))
-    add(label(M.x + 36, M.y + 58, 1, 38, TEXT, 0, menu.kind == "audio" and "Audio" or "Subtitles", true))
+    add(label(M.x + 36, M.y + 58, 1, 38, TEXT, 0, menu.title, true))
     for row = 0, M.rows - 1 do
         local i = menu.top + row
         local item = menu.items[i]
@@ -400,10 +405,15 @@ local function draw_menu(add, L)
             add(shape(ACCENT, 0, rounded(M.x + 16, y + 4, M.w - 32, MENU_ROW - 8, 14)))
         end
         local fg, dim = focused and INK or TEXT, focused and INK or TEXT_DIM
+        if not item.choose and not item.selected then
+            fg = focused and INK or TEXT_DIM
+        end
         if item.selected then
             add(shape(focused and INK or ACCENT, 0, circle(M.x + 48, y + MENU_ROW / 2, 7)))
         end
-        add(label(M.x + 72, y + MENU_ROW / 2, 4, 30, fg, 0, truncate(item.name, 34), item.selected))
+        -- Rough text widths: names ~15 units a character, details ~11.
+        local room = math.floor((M.w - 112 - #item.details * 11) / 15)
+        add(label(M.x + 72, y + MENU_ROW / 2, 4, 30, fg, 0, truncate(item.name, math.max(12, room)), item.selected))
         if item.details ~= "" then
             add(label(M.x + M.w - 40, y + MENU_ROW / 2, 6, 24, dim, focused and 0x40 or 0, item.details, false))
         end
@@ -630,35 +640,170 @@ local function quit()
     mp.commandv("quit")
 end
 
+-- Menus: { title, items, index, top, back }. An item is { name, details,
+-- selected, choose = function or nil (not selectable), keep = stay open }.
+-- `back` reopens the menu this one came from.
 local function close_menu()
     menu = nil
     reveal()
 end
 
-local function open_menu(kind)
+local function show_menu(title, items, back, wide)
+    local index = 1
+    for i, item in ipairs(items) do
+        if item.selected then
+            index = i
+            break
+        end
+    end
+    menu = { title = title, items = items, index = index, back = back, wide = wide,
+        top = math.max(1, index - MENU_ROWS + 1) }
+    reveal()
+end
+
+-- Replaces the open menu's items, e.g. when search results arrive.
+local function refill_menu(items)
+    menu.items = items
+    menu.index, menu.top = 1, 1
+    reveal()
+end
+
+local open_menu
+
+---------------------------------------------------------- subtitle search
+--
+-- Jellyview does the server calls: the controller asks by logging
+-- "JV_REQUEST ..." (Jellyview reads mpv's output) and gets the answer as
+-- script-message jellyview-sub-results / jellyview-sub-added / jellyview-sub-error.
+
+local SEARCH_LANGUAGES = { "eng", "swe", "nor", "dan", "fin", "ger", "fre", "spa", "ita", "dut", "por", "pol", "jpn" }
+local search = nil -- { lang, timeout } while waiting for Jellyview
+
+local function waiting(text)
+    return { { name = text, details = "" } }
+end
+
+local function request(...)
+    mp.msg.info("JV_REQUEST " .. table.concat({ ... }, " "))
+    if search then
+        search.timeout:kill()
+    end
+    search = search or {}
+    search.timeout = mp.add_timeout(45, function()
+        if menu and menu.searching then
+            refill_menu(waiting("No answer from Jellyview"))
+        end
+        search = nil
+    end)
+end
+
+local search_lang = nil
+
+local function search_subtitles(lang)
+    search_lang = lang
+    show_menu("Subtitles in " .. (language(lang) or lang), waiting("Searching…"), function()
+        open_menu("search")
+    end, true)
+    menu.searching = true
+    request("search-subs", lang)
+end
+
+mp.register_script_message("jellyview-sub-results", function(json)
+    if search then
+        search.timeout:kill()
+        search = nil
+    end
+    if not (menu and menu.searching) then
+        return
+    end
+    local results = utils.parse_json(json) or {}
+    if #results == 0 then
+        refill_menu(waiting("Nothing found"))
+        return
+    end
     local items = {}
+    for _, r in ipairs(results) do
+        items[#items + 1] = {
+            name = r.name, details = r.details,
+            choose = function()
+                refill_menu(waiting("Downloading…"))
+                request("download-sub", search_lang, r.id)
+            end,
+            keep = true,
+        }
+    end
+    refill_menu(items)
+end)
+
+mp.register_script_message("jellyview-sub-added", function(json)
+    if search then
+        search.timeout:kill()
+        search = nil
+    end
+    local sub = utils.parse_json(json)
+    if not sub then
+        return
+    end
+    mp.commandv("sub-add", sub.path, "select", sub.title or "", sub.lang or "")
+    if menu and menu.searching then
+        close_menu()
+    end
+end)
+
+mp.register_script_message("jellyview-sub-error", function(message)
+    if search then
+        search.timeout:kill()
+        search = nil
+    end
+    if menu and menu.searching then
+        refill_menu(waiting(message))
+    end
+end)
+
+-------------------------------------------------------------- track menus
+
+open_menu = function(kind)
+    if kind == "search" then
+        local items, seen = {}, {}
+        local function add_lang(code)
+            if code and code ~= "" and not seen[code] then
+                seen[code] = true
+                items[#items + 1] = { name = language(code) or code, details = "",
+                    choose = function() search_subtitles(code) end, keep = true }
+            end
+        end
+        add_lang(opts.sublang)
+        for _, code in ipairs(SEARCH_LANGUAGES) do
+            add_lang(code)
+        end
+        show_menu("Search subtitles in", items, function() open_menu("sub") end)
+        return
+    end
+    local items = {}
+    local property = kind == "audio" and "aid" or "sid"
+    local function track_item(name, details, selected, id)
+        return { name = name, details = details, selected = selected,
+            choose = function() mp.set_property(property, tostring(id)) end }
+    end
     if kind == "sub" then
         local none = true
         for _, t in ipairs(tracks("sub")) do
             none = none and not t.selected
         end
-        items[1] = { name = "Off", details = "", selected = none, id = "no" }
+        items[1] = track_item("Off", "", none, "no")
     end
     for _, t in ipairs(tracks(kind)) do
         local name, details = track_text(t)
-        items[#items + 1] = { name = name, details = details, selected = t.selected, id = t.id }
+        items[#items + 1] = track_item(name, details, t.selected, t.id)
     end
-    if #items == 0 then
-        items[1] = { name = "No audio tracks", details = "", selected = false, id = nil }
+    if kind == "sub" then
+        items[#items + 1] = { name = "Search for subtitles…", details = "", choose = function()
+            open_menu("search")
+        end, keep = true }
+    elseif #items == 0 then
+        items[1] = { name = "No audio tracks", details = "" }
     end
-    local index = 1
-    for i, item in ipairs(items) do
-        if item.selected then
-            index = i
-        end
-    end
-    menu = { kind = kind, items = items, index = index, top = math.max(1, index - MENU_ROWS + 1) }
-    reveal()
+    show_menu(kind == "audio" and "Audio" or "Subtitles", items)
 end
 
 local function menu_move(index)
@@ -673,10 +818,22 @@ end
 
 local function menu_choose(index)
     local item = menu.items[index]
-    if item and item.id ~= nil then
-        mp.set_property(menu.kind == "audio" and "aid" or "sid", tostring(item.id))
+    if not item or not item.choose then
+        return
     end
-    close_menu()
+    item.choose()
+    if not item.keep then
+        close_menu()
+    end
+end
+
+-- Back: to the menu this one came from, or out of the menus.
+local function menu_back()
+    if menu.back then
+        menu.back()
+    else
+        close_menu()
+    end
 end
 
 local function press(id)
@@ -706,7 +863,7 @@ local function on_menu_key(key)
         menu_choose(menu.index)
         return
     elseif key == "back" or key == "left" then
-        close_menu()
+        menu_back()
         return
     elseif key == "stop" then
         quit()

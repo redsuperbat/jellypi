@@ -92,6 +92,23 @@ pub struct UserConfiguration {
     pub subtitle_mode: Option<String>,
 }
 
+/// A subtitle file a server plugin (e.g. Open Subtitles) can download.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct RemoteSubtitle {
+    pub id: String,
+    pub name: Option<String>,
+    pub provider_name: Option<String>,
+    pub format: Option<String>,
+    pub download_count: Option<i64>,
+    pub is_hash_match: Option<bool>,
+    pub hearing_impaired: Option<bool>,
+    pub forced: Option<bool>,
+    pub machine_translated: Option<bool>,
+    pub ai_translated: Option<bool>,
+    pub three_letter_iso_language_name: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct UserDto {
@@ -337,6 +354,20 @@ fn auth_header(device_id: &str, token: Option<&str>) -> String {
         header.push_str(&format!(r#", Token="{token}""#));
     }
     header
+}
+
+/// Subtitle search and download errors, worded for the TV.
+fn subtitle_error(err: ureq::Error) -> anyhow::Error {
+    match err {
+        ureq::Error::StatusCode(401 | 403) => anyhow::anyhow!(
+            "Not allowed: enable \"Allow subtitle management\" for this user in Jellyfin"
+        ),
+        ureq::Error::StatusCode(404) => {
+            anyhow::anyhow!("No subtitle plugin on the server, e.g. Open Subtitles")
+        }
+        ureq::Error::StatusCode(code) => anyhow::anyhow!("The server answered {code}"),
+        other => anyhow::Error::new(other).context("Could not reach the server"),
+    }
 }
 
 /// Accepts "jellyfin.local:8096", "http://host/jellyfin/" etc.
@@ -599,6 +630,52 @@ impl Client {
             .with_context(|| format!("GET {path} failed"))?;
         let user: UserDto = response.body_mut().read_json()?;
         Ok(user.configuration)
+    }
+
+    /// Asks the server's subtitle plugins for `item`'s subtitles in `language`
+    /// (ISO 639-2, e.g. "swe").
+    pub fn search_subtitles(&self, item_id: &str, language: &str) -> Result<Vec<RemoteSubtitle>> {
+        let s = &self.session;
+        let path = format!(
+            "/Items/{}/RemoteSearch/Subtitles/{}",
+            urlencoding::encode(item_id),
+            urlencoding::encode(language)
+        );
+        let mut response = self
+            .agent
+            .get(format!("{}{path}", s.server))
+            .header("Authorization", auth_header(&s.device_id, Some(&s.token)))
+            .call()
+            .map_err(subtitle_error)?;
+        Ok(response.body_mut().read_json()?)
+    }
+
+    /// Has the server download a search result and store it with the item, then
+    /// returns the file itself so playback can use it right away.
+    pub fn download_subtitle(&self, item_id: &str, subtitle_id: &str) -> Result<Vec<u8>> {
+        let s = &self.session;
+        let auth = auth_header(&s.device_id, Some(&s.token));
+        let id = urlencoding::encode(subtitle_id);
+        self.agent
+            .post(format!(
+                "{}/Items/{}/RemoteSearch/Subtitles/{id}",
+                s.server,
+                urlencoding::encode(item_id)
+            ))
+            .header("Authorization", &auth)
+            .send_empty()
+            .map_err(subtitle_error)?;
+        let mut response = self
+            .agent
+            .get(format!("{}/Providers/Subtitles/Subtitles/{id}", s.server))
+            .header("Authorization", &auth)
+            .call()
+            .map_err(subtitle_error)?;
+        Ok(response
+            .body_mut()
+            .with_config()
+            .limit(16 * 1024 * 1024)
+            .read_to_vec()?)
     }
 
     /// Fetches one item fresh (e.g. to update its resume position after playback).

@@ -193,6 +193,9 @@ fn mpv_args(
     }
     if let Some(prefs) = &info.preferences {
         command.args(language_args(prefs));
+        if let Some(lang) = prefs.subtitle_language_preference.as_deref() {
+            command.arg(format!("--script-opts-append=jellyview-sublang={lang}"));
+        }
     }
     // Lets Jellyview drive mpv from the TV remote (see `send_command`).
     if cfg!(unix) {
@@ -293,6 +296,10 @@ fn run(
                 }
                 continue;
             }
+            if let Some(request) = line.split_once("JV_REQUEST ").map(|(_, r)| r) {
+                handle_request(client, item, request);
+                continue;
+            }
             log::debug!("mpv: {line}");
             if let Some(c) = parse_video_codec(line) {
                 codec = Some(c);
@@ -330,6 +337,93 @@ fn run(
         log::warn!("player exited with {status}");
     }
     Ok(())
+}
+
+/// Answers the controller's requests (see `subtitle search` in
+/// jellyview-osc.lua) on a worker thread, replying over IPC.
+fn handle_request(client: &Client, item: &Item, request: &str) {
+    let (client, item, request) = (client.clone(), item.clone(), request.to_string());
+    std::thread::spawn(move || {
+        let reply = match request.split_once(' ') {
+            Some(("search-subs", lang)) => search_subtitles(&client, &item, lang),
+            Some(("download-sub", rest)) => match rest.split_once(' ') {
+                Some((lang, id)) => download_subtitle(&client, &item, lang, id),
+                None => return log::warn!("bad controller request {request:?}"),
+            },
+            _ => return log::warn!("unknown controller request {request:?}"),
+        };
+        let (message, body) = match reply {
+            Ok(reply) => reply,
+            Err(err) => {
+                log::warn!("{request}: {err:#}");
+                ("jellyview-sub-error", format!("{err}"))
+            }
+        };
+        if let Err(err) = send_command(&["script-message", message, &body]) {
+            log::warn!("could not answer the controller: {err}");
+        }
+    });
+}
+
+type Reply = anyhow::Result<(&'static str, String)>;
+
+fn search_subtitles(client: &Client, item: &Item, lang: &str) -> Reply {
+    let results = client.search_subtitles(&item.id, lang)?;
+    let list: Vec<_> = results
+        .iter()
+        .map(|r| {
+            let mut details = Vec::new();
+            if r.is_hash_match == Some(true) {
+                details.push("Exact match".to_string());
+            }
+            if r.hearing_impaired == Some(true) {
+                details.push("SDH".into());
+            }
+            if r.forced == Some(true) {
+                details.push("Forced".into());
+            }
+            if r.machine_translated == Some(true) || r.ai_translated == Some(true) {
+                details.push("Machine translated".into());
+            }
+            if let Some(count) = r.download_count.filter(|c| *c > 0) {
+                details.push(format!("{} downloads", compact_count(count)));
+            }
+            serde_json::json!({
+                "id": r.id,
+                "name": r.name.clone().unwrap_or_else(|| r.id.clone()),
+                "details": details.join(" · "),
+            })
+        })
+        .collect();
+    Ok((
+        "jellyview-sub-results",
+        serde_json::Value::from(list).to_string(),
+    ))
+}
+
+fn download_subtitle(client: &Client, item: &Item, lang: &str, id: &str) -> Reply {
+    static DOWNLOADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let bytes = client.download_subtitle(&item.id, id)?;
+    // mpv detects the format from the contents; the extension only needs to be
+    // plausible.
+    let n = DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+    let path = dirs::runtime_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("jellyview-sub-{}-{n}.srt", std::process::id()));
+    std::fs::write(&path, bytes)?;
+    Ok((
+        "jellyview-sub-added",
+        serde_json::json!({ "path": path, "title": "Downloaded", "lang": lang }).to_string(),
+    ))
+}
+
+/// 12345 → "12k".
+fn compact_count(n: i64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{}k", n / 1_000),
+        _ => format!("{}M", n / 1_000_000),
+    }
 }
 
 /// mpv's JSON IPC socket for the running player.
