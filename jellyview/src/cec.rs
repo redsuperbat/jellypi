@@ -177,6 +177,9 @@ mod imp {
     const MSG_USER_CONTROL_PRESSED: u8 = 0x44;
     const MSG_USER_CONTROL_RELEASED: u8 = 0x45;
     const MSG_FEATURE_ABORT: u8 = 0x00;
+    const MSG_GIVE_DEVICE_POWER_STATUS: u8 = 0x8f;
+    const MSG_REPORT_POWER_STATUS: u8 = 0x90;
+    const POWER_STATUS_ON: u8 = 0x00;
     const MENU_ACTIVATED: u8 = 0x00;
     const ABORT_UNRECOGNIZED: u8 = 0x00;
 
@@ -281,6 +284,15 @@ mod imp {
                         None => log::info!("TV remote button {code:#04x} has no action"),
                     }
                 }
+                // The kernel leaves this to the follower. TVs ask before they let
+                // the remote control a device (a TCL's T-Link "Guide Menu" keeps
+                // sending "power on" until the answer is "on"), so we're always on.
+                MSG_GIVE_DEVICE_POWER_STATUS if to != BROADCAST => {
+                    transmit(
+                        &file,
+                        &[(to << 4) | from, MSG_REPORT_POWER_STATUS, POWER_STATUS_ON],
+                    );
+                }
                 // Some TVs only send buttons once the device says its menu is open.
                 MSG_MENU_REQUEST if to != BROADCAST => {
                     transmit(&file, &[(to << 4) | from, MSG_MENU_STATUS, MENU_ACTIVATED]);
@@ -302,8 +314,8 @@ mod imp {
                     announce_active_source(&file, phys_addr(&file));
                 }
                 // As a follower we must refuse what we don't support, or the TV waits
-                // for an answer. (The kernel answers the basics itself: name, power
-                // status, version, physical address.)
+                // for an answer. (The kernel answers the basics itself: name,
+                // version, physical address, vendor ID.)
                 MSG_FEATURE_ABORT | MSG_USER_CONTROL_RELEASED => {}
                 _ if to != BROADCAST => {
                     transmit(
