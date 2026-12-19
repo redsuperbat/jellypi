@@ -2,7 +2,7 @@
 
 use gpui::{
     Div, ElementId, FontWeight, IntoElement, ParentElement, SharedString, Stateful, Styled, Svg,
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, svg,
+    div, prelude::*, px, rgb, rgba, svg,
 };
 
 use crate::assets::Icon;
@@ -145,25 +145,6 @@ pub fn genre_chips(item: &Item) -> Option<Div> {
             .gap_2()
             .children(item.genres.iter().take(4).map(|g| chip(g.clone())))
     })
-}
-
-/// Fades a backdrop into the background on its left and bottom edges, so text
-/// on top of it stays readable.
-/// Two layers, each covering the whole backdrop: the Pi's GPU pays per layer.
-pub fn backdrop_fades() -> [Div; 2] {
-    [
-        // Also dims the rest of the picture a quarter, for the text on top.
-        div().absolute().inset_0().bg(linear_gradient(
-            90.,
-            linear_color_stop(rgb(BG), 0.),
-            linear_color_stop(rgba(0x0000_0040), 0.55),
-        )),
-        div().absolute().inset_0().bg(linear_gradient(
-            180.,
-            linear_color_stop(rgba(with_alpha(BG, 0)), 0.4),
-            linear_color_stop(rgb(BG), 0.97),
-        )),
-    ]
 }
 
 pub fn section_title(text: impl Into<SharedString>) -> Div {

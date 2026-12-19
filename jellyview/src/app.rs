@@ -21,6 +21,7 @@ use gpui::{
 };
 
 use crate::assets::Icon;
+use crate::backdrop;
 use crate::cec::{self, RemoteKey};
 use crate::config;
 use crate::hwdec;
@@ -833,9 +834,40 @@ impl JellyView {
         }
 
         let client = self.client.clone()?;
-        self.images.insert(key.clone(), ImageState::Loading);
         let image = image.clone();
         let rx = net::run(move || client.download_image(&image, size, &path).map(|()| path));
+        self.await_image(key, rx, cx);
+        None
+    }
+
+    /// The item's backdrop with its fades blended in (see `backdrop::bake`),
+    /// baking it once after the download.
+    fn backdrop_path(&mut self, image: &ImageRef, cx: &mut Context<Self>) -> Option<PathBuf> {
+        let source = self.image_path(image, BACKDROP_FETCH, cx)?;
+        let baked = source.with_extension("faded.jpg");
+        let key = baked.to_string_lossy().into_owned();
+        match self.images.get(&key) {
+            Some(ImageState::Ready(path)) => return Some(path.clone()),
+            Some(ImageState::Loading | ImageState::Failed) => return None,
+            None => {}
+        }
+        if baked.is_file() {
+            self.images.insert(key, ImageState::Ready(baked.clone()));
+            return Some(baked);
+        }
+        let rx = net::run(move || backdrop::bake(&source, &baked).map(|()| baked));
+        self.await_image(key, rx, cx);
+        None
+    }
+
+    /// Marks `key` loading until `rx` delivers its file, then redraws.
+    fn await_image(
+        &mut self,
+        key: String,
+        rx: futures::channel::oneshot::Receiver<anyhow::Result<PathBuf>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.images.insert(key.clone(), ImageState::Loading);
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or_else(|_| Err(anyhow!("cancelled")));
             this.update(cx, |this, cx| {
@@ -852,7 +884,6 @@ impl JellyView {
             .ok();
         })
         .detach();
-        None
     }
 
     // ------------------------------------------------------------ playback
@@ -1704,18 +1735,16 @@ impl JellyView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let image = item?.backdrop_image()?;
-        let path = self.image_path(&image, BACKDROP_FETCH, cx)?;
+        let path = self.backdrop_path(&image, cx)?;
         let width = content_width(window) * 0.85;
         Some(
-            div()
+            img(path)
                 .absolute()
                 .top_0()
                 .right_0()
                 .w(px(width))
-                .h(px(width / 1.8))
-                .overflow_hidden()
-                .child(img(path).size_full().object_fit(ObjectFit::Cover))
-                .children(ui::backdrop_fades())
+                .h(px(width / backdrop::ASPECT))
+                .object_fit(ObjectFit::Cover)
                 .into_any_element(),
         )
     }
@@ -2019,6 +2048,12 @@ impl JellyView {
                             .id(ElementId::Name(format!("home-row-{ix}").into()))
                             .overflow_x_scroll()
                             .track_scroll(&scroll)
+                            // Under the mouse only the row scrolls, not the page too
+                            // (the row's own scroll handler runs before this one).
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                this.last_scroll = Some(Instant::now());
+                                cx.stop_propagation();
+                            }))
                             .flex()
                             .gap(px(GRID_GAP))
                             .p(px(4.))

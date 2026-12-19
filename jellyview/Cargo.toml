@@ -18,6 +18,8 @@ log = "0.4"
 env_logger = "0.11"
 urlencoding = "2"
 futures = "0.3"
+# Already in the build through GPUI; used to bake backdrops (backdrop.rs).
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
