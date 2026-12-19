@@ -94,8 +94,10 @@ jobs:
       - name: Build the SD image
         run: |
           nix build --print-build-logs --out-link image .#sdImage
-          cp image/sd-image/*.img.zst jellypi.img.zst
-          ls -lh jellypi.img.zst
+          # Nix compresses fast (level 3); a release asset may be at most 2 GiB.
+          # A 128 MiB window (--long=27) still decompresses without extra flags.
+          zstd -dc image/sd-image/*.img.zst | zstd -19 -T0 --long=27 -o jellypi.img.zst
+          ls -l image/sd-image/*.img.zst jellypi.img.zst
 
       - name: Publish
         env:
