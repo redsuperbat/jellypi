@@ -9,15 +9,15 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
     KeyDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, ScrollHandle, ScrollStrategy,
-    SharedString, Subscription, UniformListScrollHandle, Window, actions, div, img, prelude::*, px,
-    relative, rgb, rgba, uniform_list,
+    SharedString, Size, Subscription, UniformListScrollHandle, Window, actions, div, img,
+    prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 
 use crate::assets::Icon;
@@ -48,9 +48,6 @@ pub fn init(cx: &mut App) {
 
 /// Decoded images kept in memory; older ones are re-read from the disk cache.
 const IMAGE_CACHE_ITEMS: usize = 160;
-/// Server-side scaling targets for downloaded images (1.5x the card size).
-const POSTER_FETCH: ImageSize = ImageSize::Height(405);
-const WIDE_FETCH: ImageSize = ImageSize::Height(254);
 const BACKDROP_FETCH: ImageSize = ImageSize::Width(1600);
 const LOGO_FETCH: ImageSize = ImageSize::Fit {
     width: 900,
@@ -280,6 +277,11 @@ pub struct JellyView {
     /// The home card under the mouse, shown in the hero.
     hovered: Option<Item>,
     last_mouse: Option<Point<Pixels>>,
+    /// Last scroll-wheel event on the home page: the hero ignores cards passing
+    /// under a still mouse while scrolling (swapping backdrops makes it stutter).
+    last_scroll: Option<Instant>,
+    /// Display pixels per logical pixel; cards' pictures are downloaded at this size.
+    scale: f32,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -343,6 +345,8 @@ impl JellyView {
             rail_focus: None,
             hovered: None,
             last_mouse: None,
+            last_scroll: None,
+            scale: window.scale_factor(),
             _subscriptions: subscriptions,
         };
         Self::check_hardware_decoding(cx);
@@ -1375,6 +1379,9 @@ impl JellyView {
                 if let Some(home_row) = self.home_rows.get(row) {
                     home_row.scroll.scroll_to_item(col);
                 }
+                // The scroll happens after this render, which then skipped the
+                // pictures it brings into view (see `near_view`); draw them next frame.
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
             }
             Some(page) => {
                 page.selected = index;
@@ -1784,27 +1791,35 @@ impl JellyView {
             .into_any_element()
     }
 
+    /// The card for `items[ix]`. Without `show_image` (far off screen) it skips
+    /// loading the picture, so scrolling only decodes what comes into view.
+    #[allow(clippy::too_many_arguments)]
     fn render_card(
         &mut self,
-        item: &Item,
+        items: &Arc<Vec<Item>>,
+        ix: usize,
         wide: bool,
         selected: bool,
         hover_hero: bool,
+        show_image: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let item = &items[ix];
         let (w, h) = if wide {
             (WIDE_W, WIDE_H)
         } else {
             (POSTER_W, POSTER_H)
         };
-        let image = if wide {
+        let image = if !show_image {
+            None
+        } else if wide {
             item.landscape_image()
         } else {
             item.primary_image()
         };
-        let image = image.and_then(|image| {
-            self.image_path(&image, if wide { WIDE_FETCH } else { POSTER_FETCH }, cx)
-        });
+        // Downloaded at the size it is shown, in display pixels.
+        let fetch = ImageSize::Height((h * self.scale).round() as u32);
+        let image = image.and_then(|image| self.image_path(&image, fetch, cx));
         let played = item.user_data.as_ref().is_some_and(|d| d.played);
         let (title, subtitle) = item.card_lines();
         let initial: SharedString = title
@@ -1813,8 +1828,8 @@ impl JellyView {
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_default()
             .into();
-        let target = item.clone();
-        let hovered_item = item.clone();
+        // The listeners share the list instead of each cloning the item.
+        let (click_items, hover_items) = (items.clone(), items.clone());
 
         div()
             .id(ElementId::Name(format!("card-{}", item.id).into()))
@@ -1825,11 +1840,20 @@ impl JellyView {
             .gap_1()
             .cursor_pointer()
             .group("card")
-            .on_click(cx.listener(move |this, _, window, cx| this.open(target.clone(), window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open(click_items[ix].clone(), window, cx)
+            }))
             .when(hover_hero, |this| {
                 this.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.hovered = Some(hovered_item.clone());
+                    let item = &hover_items[ix];
+                    let scrolling = this
+                        .last_scroll
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+                    if *hovered
+                        && !scrolling
+                        && this.hovered.as_ref().is_none_or(|h| h.id != item.id)
+                    {
+                        this.hovered = Some(item.clone());
                         cx.notify();
                     }
                 }))
@@ -1854,6 +1878,7 @@ impl JellyView {
                             .size_full()
                             .object_fit(ObjectFit::Cover)
                             .into_any_element(),
+                        None if !show_image => div().into_any_element(),
                         None => div()
                             .size_full()
                             .flex()
@@ -1925,7 +1950,8 @@ impl JellyView {
         let backdrop = self.render_backdrop(hero.as_ref(), window, cx);
         let selected =
             (self.remote_active && self.rail_focus.is_none()).then_some(self.home_selected);
-        let viewport_h = window.viewport_size().height.as_f32();
+        let viewport = window.viewport_size();
+        let viewport_h = viewport.height.as_f32();
 
         let hero_info = div()
             .flex_none()
@@ -1948,6 +1974,7 @@ impl JellyView {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.home_scroll)
+            .on_scroll(cx.listener(|this, _, _, _| this.last_scroll = Some(Instant::now())))
             .px(px(PAGE_PAD))
             .pb(px(PAGE_PAD))
             .flex()
@@ -1971,12 +1998,12 @@ impl JellyView {
             .map(|r| (r.title.clone(), r.wide, r.items.clone(), r.scroll.clone()))
             .collect();
         for (ix, (title, wide, items, scroll)) in rows.into_iter().enumerate() {
-            let cards: Vec<AnyElement> = items
-                .iter()
-                .enumerate()
-                .map(|(col, item)| {
-                    let wide = wide || item.is_wide();
-                    self.render_card(item, wide, selected == Some(start + col), true, cx)
+            let cards: Vec<AnyElement> = (0..items.len())
+                .map(|col| {
+                    let wide = wide || items[col].is_wide();
+                    let show = near_view(&scroll, col, viewport);
+                    let selected = selected == Some(start + col);
+                    self.render_card(&items, col, wide, selected, true, show, cx)
                 })
                 .collect();
             start += items.len();
@@ -2127,7 +2154,8 @@ impl JellyView {
                             .flex()
                             .gap(px(GRID_GAP))
                             .children((start..end).map(|ix| {
-                                this.render_card(&items[ix], wide, selected == Some(ix), false, cx)
+                                let selected = selected == Some(ix);
+                                this.render_card(&items, ix, wide, selected, false, true, cx)
                             }))
                     })
                     .collect::<Vec<_>>()
@@ -2407,6 +2435,7 @@ impl JellyView {
 impl Render for JellyView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let logged_in = self.client.is_some();
+        self.scale = window.scale_factor();
         div()
             .id("root")
             .track_focus(&self.focus_handle)
@@ -2474,6 +2503,23 @@ impl Render for JellyView {
                 )
             })
     }
+}
+
+/// Whether card `ix` of a home row is on screen or close to it, judging by
+/// where the last frame laid it out. Of the cards not laid out yet, the first
+/// few count as near: they fill the first frame.
+fn near_view(row: &ScrollHandle, ix: usize, viewport: Size<Pixels>) -> bool {
+    const MARGIN: f32 = 600.;
+    let Some(bounds) = row.bounds_for_item(ix) else {
+        return ix < 12;
+    };
+    // The row's own scroll isn't in its children's bounds; the page's is.
+    let x = (bounds.origin.x + row.offset().x).as_f32();
+    let y = bounds.origin.y.as_f32();
+    x + bounds.size.width.as_f32() > -MARGIN
+        && x < viewport.width.as_f32() + MARGIN
+        && y + bounds.size.height.as_f32() > -MARGIN
+        && y < viewport.height.as_f32() + MARGIN
 }
 
 /// Width of the page area right of the rail.

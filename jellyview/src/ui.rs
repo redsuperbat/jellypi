@@ -149,13 +149,14 @@ pub fn genre_chips(item: &Item) -> Option<Div> {
 
 /// Fades a backdrop into the background on its left and bottom edges, so text
 /// on top of it stays readable.
-pub fn backdrop_fades() -> [Div; 3] {
+/// Two layers, each covering the whole backdrop: the Pi's GPU pays per layer.
+pub fn backdrop_fades() -> [Div; 2] {
     [
-        div().absolute().inset_0().bg(rgba(0x0000_0040)),
+        // Also dims the rest of the picture a quarter, for the text on top.
         div().absolute().inset_0().bg(linear_gradient(
             90.,
             linear_color_stop(rgb(BG), 0.),
-            linear_color_stop(rgba(with_alpha(BG, 0)), 0.55),
+            linear_color_stop(rgba(0x0000_0040), 0.55),
         )),
         div().absolute().inset_0().bg(linear_gradient(
             180.,
