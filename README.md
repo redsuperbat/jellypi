@@ -59,7 +59,8 @@ and the workflow.
 ## Notes
 
 - **Logo:** `logo/jellypi.png` (882 px) with copies at 512, 256, 128 and 64 px. Raspberry Pi
-  Imager shows the 128 px one.
+  Imager shows the 128 px one. `logo/jellypi-mark.png` (and `-256`, 256 px tall) is the raspberry
+  alone on a transparent background, as on Jellyview's sign-in screen.
 
 - **Remote:** some TVs only forward remote keys over CEC after you pick the device in their
   input menu (on TCL: Option → T-Link → Setup → Guide menu). Unmapped keys are logged:

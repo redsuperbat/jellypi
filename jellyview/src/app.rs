@@ -1511,7 +1511,7 @@ impl JellyView {
                         div()
                             .flex()
                             .justify_center()
-                            .child(img(LOGO).size(px(128.))),
+                            .child(img(LOGO).w(px(105.)).h(px(128.))),
                     )
                     .child(
                         div()

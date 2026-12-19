@@ -20,7 +20,8 @@ pub enum Icon {
     Star,
 }
 
-/// The JellyPi logo (`logo/jellypi-256.png` at the repo root), for `img()`.
+/// The JellyPi raspberry without its tile (`logo/jellypi-mark-256.png` at the
+/// repo root), for `img()`. 211x256.
 pub const LOGO: &str = "logo.png";
 
 impl Icon {
