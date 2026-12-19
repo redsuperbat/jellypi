@@ -105,7 +105,15 @@
     };
   };
   # Restart the client if it crashes or is quit
-  systemd.services."cage-tty1".serviceConfig.Restart = "always";
+  systemd.services."cage-tty1".serviceConfig = {
+    Restart = "always";
+    # Mesa 26.1.8's Pi GPU driver (v3d) leaks one sync_file fd per
+    # eglSwapBuffers on Wayland, so mpv leaks one per video frame. At the
+    # default 1024 that runs out after ~40 s of a 24 fps film and the picture
+    # turns purple ("Failed to duplicate dmabuf fd: Too many open files").
+    # 524288 lasts ~6 h of video; each movie starts a fresh mpv.
+    LimitNOFILE = 524288;
+  };
   # The kiosk owns tty1. Without this, `nixos-rebuild switch` starts the login
   # prompt there (as getty@tty1, or as autovt@tty1 via logind), which stops the
   # kiosk: the two conflict.
