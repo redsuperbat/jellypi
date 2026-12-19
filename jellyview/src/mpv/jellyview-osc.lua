@@ -1,25 +1,42 @@
 -- Jellyview's on-screen controller for mpv, drawn in Jellyview's style.
 --
--- Replaces mpv's own OSC (Jellyview runs mpv with --osc=no). It is built for the
--- TV remote: it has no buttons and appears on its own whenever something
--- happens (a seek, pause, buffering, a new file or the mouse moving), then fades
--- out. While playback is paused or buffering it stays up.
+-- Replaces mpv's own OSC (Jellyview runs mpv with --osc=no). It works with the
+-- TV remote, a keyboard and a mouse:
 --
--- Jellyview passes the item's text with --script-opts-append:
+--   * Hidden or just showing: Left/Right seek, OK plays/pauses, Up/Down move
+--     into the controls.
+--   * In the controls: arrows move between the seek bar and the buttons, OK
+--     presses. On the seek bar Left/Right seek.
+--   * Audio and subtitle menus list the file's tracks; Back closes them.
+--   * Back (outside a menu) and Stop end playback.
+--
+-- Jellyview sends the remote's buttons as `script-message jellyview-key <key>`
+-- (keys: up down left right select back play pause playpause stop rewind
+-- fastforward); the same keys on a keyboard are bound here directly.
+--
+-- Jellyview passes the item's details with --script-opts-append:
 --   jellyview-title     the big line, e.g. the episode name
 --   jellyview-subtitle  the line above it, e.g. "S1:E3 · Series"
+--   jellyview-subs      JSON list of the server's external subtitle files:
+--                       [{"url": ..., "title": ..., "lang": ...}]
+--
+-- Drawing is kept cheap for the Pi: every shape covers its own pixels only (no
+-- stacked layers), and the controller redraws once a second unless something
+-- changes.
 --
 -- Embedded in the jellyview binary and written next to its config on every
 -- playback (see src/config.rs); edit this file, not the written copy.
 
 local mp = require "mp"
 local options = require "mp.options"
+local utils = require "mp.utils"
 
 local opts = {
     title = "",
     subtitle = "",
+    subs = "",
     -- Seconds the controls stay up after the last action.
-    timeout = 4,
+    timeout = 5,
     -- Font for all text; empty uses mpv's --osd-font.
     font = "",
 }
@@ -31,15 +48,25 @@ local TEXT_DIM = "BAB0A7" -- 0xa7b0ba
 local ACCENT = "E6CF5C"   -- 0x5ccfe6
 local WHITE = "FFFFFF"
 local BLACK = "000000"
+local INK = "1A1512"      -- dark text on the accent colour
 
 -- Layout in a virtual canvas 1080 units tall; the width follows the screen.
 local H = 1080
 local FADE_SECONDS = 0.2
 local FRAME = 1 / 30
+local BACK_SECONDS, FORWARD_SECONDS = 10, 30
 
 local overlay = mp.create_osd_overlay("ass-events")
 -- Current opacity (animated) and the one it is fading to, both 0..1.
 local opacity, target = 0, 0
+-- Remote/keyboard focus: nil (none), "bar", or a button id.
+local focus = nil
+-- Button or "bar" under the mouse, and the mouse in canvas units.
+local hover, mouse = nil, nil
+-- Seek bar being dragged with the mouse.
+local dragging = false
+-- Open track menu: { kind = "audio"|"sub", items = {...}, index = n, top = n }.
+local menu = nil
 
 ---------------------------------------------------------------- drawing helpers
 
@@ -58,19 +85,31 @@ local function escape(s)
     return s
 end
 
+local function n(v)
+    return string.format("%.1f", v)
+end
+
 local function shape(color, a, path)
     return string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&%s\\p1}%s{\\p0}", color, alpha(a), path)
 end
 
-local function n(v)
-    return string.format("%.1f", v)
+-- An outline only: `path` stroked `width` wide, not filled.
+local function outline(color, a, width, path)
+    return string.format(
+        "{\\an7\\pos(0,0)\\bord%s\\shad0\\1a&HFF&\\3c&H%s&\\3a&H%02X&\\p1}%s{\\p0}",
+        n(width), color, faded(a), path
+    )
+end
+
+local function rect(x, y, w, h)
+    return table.concat({ "m", n(x), n(y), "l", n(x + w), n(y), n(x + w), n(y + h), n(x), n(y + h) }, " ")
 end
 
 -- A rectangle with corner radius `r` (clamped to a pill), as ASS drawing commands.
 local function rounded(x, y, w, h, r)
     r = math.min(r, w / 2, h / 2)
     if r <= 0 then
-        return table.concat({ "m", n(x), n(y), "l", n(x + w), n(y), n(x + w), n(y + h), n(x), n(y + h) }, " ")
+        return rect(x, y, w, h)
     end
     local k = r * 0.5523 -- bezier handle length for a quarter circle
     local x2, y2 = x + w, y + h
@@ -91,14 +130,34 @@ local function circle(cx, cy, r)
     return rounded(cx - r, cy - r, 2 * r, 2 * r, r)
 end
 
+local function poly(points)
+    local out = { "m", n(points[1]), n(points[2]), "l" }
+    for i = 3, #points, 2 do
+        out[#out + 1] = n(points[i])
+        out[#out + 1] = n(points[i + 1])
+    end
+    return table.concat(out, " ")
+end
+
+local function font_tag()
+    return opts.font ~= "" and ("\\fn" .. opts.font) or ""
+end
+
 -- One line of text anchored at (x, y) with ASS alignment `an` (1 bottom-left,
--- 3 bottom-right, 5 centre, 7 top-left, 9 top-right). A soft dark halo keeps it
--- readable over bright scenes.
+-- 3 bottom-right, 5 centre, 7 top-left, 9 top-right). A thin dark outline keeps
+-- it readable over bright scenes.
 local function text(x, y, an, size, color, a, s, bold)
-    local font = opts.font ~= "" and ("\\fn" .. opts.font) or ""
     return string.format(
-        "{\\an%d\\pos(%s,%s)\\q2\\fs%d\\b%d\\bord2\\shad0\\blur4\\1c&H%s&\\3c&H000000&%s\\3a&H%02X&%s}%s",
-        an, n(x), n(y), size, bold and 1 or 0, color, alpha(a), faded(0xA0), font, escape(s)
+        "{\\an%d\\pos(%s,%s)\\q2\\fs%d\\b%d\\bord1.5\\shad0\\1c&H%s&\\3c&H000000&%s\\3a&H%02X&%s}%s",
+        an, n(x), n(y), size, bold and 1 or 0, color, alpha(a), faded(0x80), font_tag(), escape(s)
+    )
+end
+
+-- Text without an outline, for labels on solid backgrounds.
+local function label(x, y, an, size, color, a, s, bold)
+    return string.format(
+        "{\\an%d\\pos(%s,%s)\\q2\\fs%d\\b%d\\bord0\\shad0\\1c&H%s&%s%s}%s",
+        an, n(x), n(y), size, bold and 1 or 0, color, alpha(a), font_tag(), escape(s)
     )
 end
 
@@ -126,97 +185,356 @@ local function clock(t)
     return string.format("%d:%02d", m, s)
 end
 
+------------------------------------------------------------------------ tracks
+
+local LANGUAGES = {
+    eng = "English", en = "English", swe = "Swedish", sv = "Swedish",
+    nor = "Norwegian", nob = "Norwegian", no = "Norwegian", nb = "Norwegian",
+    dan = "Danish", da = "Danish", fin = "Finnish", fi = "Finnish",
+    ger = "German", deu = "German", de = "German", fre = "French", fra = "French",
+    fr = "French", spa = "Spanish", es = "Spanish", ita = "Italian", it = "Italian",
+    por = "Portuguese", pt = "Portuguese", dut = "Dutch", nld = "Dutch", nl = "Dutch",
+    pol = "Polish", pl = "Polish", rus = "Russian", ru = "Russian",
+    jpn = "Japanese", ja = "Japanese", kor = "Korean", ko = "Korean",
+    chi = "Chinese", zho = "Chinese", zh = "Chinese", ara = "Arabic", ar = "Arabic",
+    hin = "Hindi", hi = "Hindi", tur = "Turkish", tr = "Turkish", gre = "Greek",
+    ell = "Greek", el = "Greek", heb = "Hebrew", he = "Hebrew", ice = "Icelandic",
+    isl = "Icelandic", is = "Icelandic", cze = "Czech", ces = "Czech", cs = "Czech",
+    hun = "Hungarian", hu = "Hungarian", tha = "Thai", th = "Thai", ukr = "Ukrainian",
+    uk = "Ukrainian",
+}
+
+local CODECS = {
+    ac3 = "Dolby Digital", eac3 = "Dolby Digital Plus", truehd = "Dolby TrueHD",
+    dts = "DTS", aac = "AAC", flac = "FLAC", opus = "Opus", mp3 = "MP3",
+    vorbis = "Vorbis", alac = "ALAC",
+    subrip = "SRT", srt = "SRT", ass = "ASS", ssa = "SSA", webvtt = "WebVTT",
+    mov_text = "Text", hdmv_pgs_subtitle = "PGS", dvd_subtitle = "VobSub",
+    dvb_subtitle = "DVB",
+}
+
+local function language(code)
+    if not code or code == "" or code == "und" then
+        return nil
+    end
+    return LANGUAGES[code:lower()] or code:upper()
+end
+
+local function channels(count)
+    if not count then
+        return nil
+    end
+    return ({ [1] = "Mono", [2] = "Stereo", [6] = "5.1", [7] = "6.1", [8] = "7.1" })[count]
+        or (count .. " ch")
+end
+
+-- The menu's name for a track and the dimmer details after it.
+local function track_text(t)
+    local lang, title = language(t.lang), t.title
+    local name
+    if lang and title and not title:lower():find(lang:lower(), 1, true) then
+        name = lang .. " – " .. title
+    else
+        name = title or lang or ("Track " .. t.id)
+    end
+    local details = {}
+    local codec = t.codec and (CODECS[t.codec] or (t.codec:match("^pcm") and "PCM") or t.codec:upper())
+    details[#details + 1] = codec
+    if t.type == "audio" then
+        details[#details + 1] = channels(t["demux-channel-count"])
+    end
+    if t.forced then
+        details[#details + 1] = "Forced"
+    end
+    if t.external then
+        details[#details + 1] = "External"
+    end
+    return name, table.concat(details, " · ")
+end
+
+local function tracks(kind)
+    local list = {}
+    for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+        if t.type == kind then
+            list[#list + 1] = t
+        end
+    end
+    return list
+end
+
+-- The selected track's name, for the button captions.
+local function current_track(kind)
+    for _, t in ipairs(tracks(kind)) do
+        if t.selected then
+            return (track_text(t))
+        end
+    end
+    return kind == "sub" and "Off" or "None"
+end
+
+------------------------------------------------------------------------ layout
+
+local BUTTONS = {
+    { id = "back", r = 36 },
+    { id = "play", r = 46 },
+    { id = "forward", r = 36 },
+    { id = "audio", r = 36 },
+    { id = "subs", r = 36 },
+    { id = "stop", r = 36 },
+}
+local BUTTON_INDEX = {}
+for i, b in ipairs(BUTTONS) do
+    BUTTON_INDEX[b.id] = i
+end
+
+local MENU_ROW, MENU_ROWS, MENU_WIDTH, MENU_HEADER = 64, 8, 780, 92
+
+-- Positions of everything, shared by drawing and the mouse.
+local function layout()
+    local dims = mp.get_property_native("osd-dimensions")
+    if not dims or dims.w <= 0 or dims.h <= 0 then
+        return nil
+    end
+    local W = math.floor(H * dims.w / dims.h + 0.5)
+    local pad = math.floor(W * 0.05) -- clear of TV overscan
+    local L = { W = W, pad = pad, dims = dims }
+    L.bar = { x = pad, y = H - 222, w = W - 2 * pad, h = 8 }
+    L.row_y = H - 112
+    local cx = W / 2
+    local right = W - pad - 36
+    local x = { back = cx - 124, play = cx, forward = cx + 124,
+        audio = right - 208, subs = right - 104, stop = right }
+    L.buttons = {}
+    for _, b in ipairs(BUTTONS) do
+        L.buttons[#L.buttons + 1] = { id = b.id, r = b.r, x = x[b.id], y = L.row_y }
+    end
+    if menu then
+        local rows = math.min(#menu.items, MENU_ROWS)
+        local h = MENU_HEADER + rows * MENU_ROW + 24
+        L.menu = { x = (W - MENU_WIDTH) / 2, y = math.max(60, (H - 300 - h) / 2 + 40),
+            w = MENU_WIDTH, h = h, rows = rows }
+    end
+    return L
+end
+
+local function bar_hit(L, m)
+    local b = L.bar
+    return m.x >= b.x - 12 and m.x <= b.x + b.w + 12 and m.y >= b.y - 22 and m.y <= b.y + b.h + 22
+end
+
+local function button_at(L, m)
+    for _, b in ipairs(L.buttons) do
+        if (m.x - b.x) ^ 2 + (m.y - b.y) ^ 2 <= (b.r + 8) ^ 2 then
+            return b.id
+        end
+    end
+    return nil
+end
+
+local function menu_row_at(L, m)
+    local M = L.menu
+    if not M or m.x < M.x or m.x > M.x + M.w then
+        return nil
+    end
+    local row = math.floor((m.y - M.y - MENU_HEADER) / MENU_ROW)
+    if row < 0 or row >= M.rows then
+        return nil
+    end
+    return menu.top + row
+end
+
 ---------------------------------------------------------------------- render
+
+local function draw_icon(add, id, x, y, color)
+    if id == "play" then
+        if mp.get_property_bool("pause") then
+            add(shape(color, 0, poly({ x - 13, y - 22, x + 23, y, x - 13, y + 22 })))
+        else
+            add(shape(color, 0, rounded(x - 17, y - 20, 12, 40, 3)))
+            add(shape(color, 0, rounded(x + 5, y - 20, 12, 40, 3)))
+        end
+    elseif id == "back" or id == "forward" then
+        local d = id == "back" and -1 or 1
+        add(shape(color, 0, poly({ x - 14 * d, y - 14, x + 2 * d, y, x - 14 * d, y + 14 })))
+        add(shape(color, 0, poly({ x + 0 * d, y - 14, x + 16 * d, y, x + 0 * d, y + 14 })))
+    elseif id == "stop" then
+        add(shape(color, 0, rounded(x - 14, y - 14, 28, 28, 4)))
+    elseif id == "audio" then
+        add(shape(color, 0, poly({ x - 18, y - 8, x - 9, y - 8, x + 3, y - 18, x + 3, y + 18, x - 9, y + 8, x - 18, y + 8 })))
+        add(shape(color, 0, table.concat({
+            "m", n(x + 9), n(y - 11), "b", n(x + 16), n(y - 5), n(x + 16), n(y + 5), n(x + 9), n(y + 11),
+            "l", n(x + 12), n(y + 14), "b", n(x + 21), n(y + 6), n(x + 21), n(y - 6), n(x + 12), n(y - 14),
+        }, " ")))
+    elseif id == "subs" then
+        add(outline(color, 0, 2.5, rounded(x - 20, y - 14, 40, 28, 6)))
+        add(label(x, y + 1, 5, 17, color, 0, "CC", true))
+    end
+end
+
+local function caption(id)
+    if id == "back" then
+        return "Back " .. BACK_SECONDS .. " s"
+    elseif id == "forward" then
+        return "Forward " .. FORWARD_SECONDS .. " s"
+    elseif id == "play" then
+        return mp.get_property_bool("pause") and "Play" or "Pause"
+    elseif id == "audio" then
+        return "Audio: " .. current_track("audio")
+    elseif id == "subs" then
+        return "Subtitles: " .. current_track("sub")
+    elseif id == "stop" then
+        return "Stop"
+    end
+end
+
+local function draw_menu(add, L)
+    local M = L.menu
+    add(shape(BLACK, 0x26, rounded(M.x, M.y, M.w, M.h, 24)))
+    add(label(M.x + 36, M.y + 58, 1, 38, TEXT, 0, menu.kind == "audio" and "Audio" or "Subtitles", true))
+    for row = 0, M.rows - 1 do
+        local i = menu.top + row
+        local item = menu.items[i]
+        local y = M.y + MENU_HEADER + row * MENU_ROW
+        local focused = i == menu.index
+        if focused then
+            add(shape(ACCENT, 0, rounded(M.x + 16, y + 4, M.w - 32, MENU_ROW - 8, 14)))
+        end
+        local fg, dim = focused and INK or TEXT, focused and INK or TEXT_DIM
+        if item.selected then
+            add(shape(focused and INK or ACCENT, 0, circle(M.x + 48, y + MENU_ROW / 2, 7)))
+        end
+        add(label(M.x + 72, y + MENU_ROW / 2, 4, 30, fg, 0, truncate(item.name, 34), item.selected))
+        if item.details ~= "" then
+            add(label(M.x + M.w - 40, y + MENU_ROW / 2, 6, 24, dim, focused and 0x40 or 0, item.details, false))
+        end
+    end
+    -- More rows above or below the visible ones.
+    if menu.top > 1 then
+        add(shape(TEXT_DIM, 0, poly({ M.x + M.w / 2 - 12, M.y + MENU_HEADER - 4, M.x + M.w / 2 + 12,
+            M.y + MENU_HEADER - 4, M.x + M.w / 2, M.y + MENU_HEADER - 16 })))
+    end
+    if menu.top + M.rows - 1 < #menu.items then
+        local y = M.y + M.h - 14
+        add(shape(TEXT_DIM, 0, poly({ M.x + M.w / 2 - 12, y - 6, M.x + M.w / 2 + 12, y - 6, M.x + M.w / 2, y + 6 })))
+    end
+end
 
 local function render()
     if opacity <= 0 then
         overlay:remove()
         return
     end
-    local dims = mp.get_property_native("osd-dimensions")
-    if not dims or dims.w <= 0 or dims.h <= 0 then
+    local L = layout()
+    if not L then
         return
     end
-    local W = math.floor(H * dims.w / dims.h + 0.5)
+    local W, pad = L.W, L.pad
     overlay.res_x, overlay.res_y = W, H
 
     local pos = mp.get_property_number("time-pos")
     local duration = mp.get_property_number("duration")
-    local paused = mp.get_property_bool("pause")
     local buffering = mp.get_property_bool("paused-for-cache")
     local speed = mp.get_property_number("speed", 1)
 
-    -- Keep clear of TV overscan.
-    local pad = math.floor(W * 0.05)
     local out = {}
     local function add(s)
         out[#out + 1] = s
     end
 
-    -- Bottom scrim: a fade to black behind the text and seek bar. ASS has no
-    -- gradients, so it stacks bands that all reach the bottom edge (no seams
-    -- between them), each darkening what is below its top edge a little more.
-    local scrim, bands, darkest = 460, 32, 0.82
-    local covered = 0 -- opacity reached so far
-    for i = 1, bands do
-        local want = darkest * (i / bands) ^ 1.6
-        local band = 1 - (1 - want) / (1 - covered)
-        covered = want
-        local y = H - scrim + (i - 1) * scrim / bands
-        add(shape(BLACK, math.floor(255 * (1 - band) + 0.5), rounded(0, y, W, H - y, 0)))
+    -- Bottom scrim: a fade to black behind the controls. ASS has no gradients, so
+    -- it is drawn as bands of rising opacity. They don't overlap: each pixel is
+    -- covered once, which the Pi's GPU can afford on every video frame.
+    local scrim, bands, darkest = 520, 26, 0.84
+    for i = 0, bands - 1 do
+        local y1 = math.floor(H - scrim + i * scrim / bands)
+        local y2 = math.floor(H - scrim + (i + 1) * scrim / bands)
+        local want = darkest * ((i + 0.5) / bands) ^ 1.6
+        add(shape(BLACK, math.floor(255 * (1 - want) + 0.5), rect(0, y1, W, y2 - y1)))
     end
 
     -- Title block.
     local title = opts.title ~= "" and opts.title or mp.get_property("media-title", "")
     local max_chars = math.floor((W - 2 * pad - 360) / 27)
     if opts.subtitle ~= "" then
-        add(text(pad, H - 236, 1, 32, TEXT_DIM, 0, truncate(opts.subtitle, max_chars + 20), false))
+        add(text(pad, H - 336, 1, 32, TEXT_DIM, 0, truncate(opts.subtitle, max_chars + 20), false))
     end
-    add(text(pad, H - 168, 1, 58, TEXT, 0, truncate(title, max_chars), true))
-
+    add(text(pad, H - 268, 1, 58, TEXT, 0, truncate(title, max_chars), true))
     if pos and duration and duration > 0 then
         local remaining = math.max(0, duration - pos)
         local ends = os.date("%H:%M", os.time() + math.floor(remaining / speed))
-        add(text(W - pad, H - 172, 3, 32, TEXT_DIM, 0, "Ends at " .. ends, false))
+        add(text(W - pad, H - 272, 3, 32, TEXT_DIM, 0, "Ends at " .. ends, false))
     end
 
-    -- Seek bar: track, buffered range, chapter gaps, progress, knob.
-    local bar_x, bar_w, bar_y, bar_h = pad, W - 2 * pad, H - 128, 8
-    add(shape(WHITE, 0xCC, rounded(bar_x, bar_y, bar_w, bar_h, bar_h / 2)))
+    -- Seek bar: track, buffered range, chapter marks, progress, knob.
+    local b = L.bar
+    local active = focus == "bar" or hover == "bar" or dragging
+    local bh = active and 12 or b.h
+    local by = b.y + (b.h - bh) / 2
+    add(shape(WHITE, 0xCC, rounded(b.x, by, b.w, bh, bh / 2)))
     if pos and duration and duration > 0 then
         local frac = math.min(1, math.max(0, pos / duration))
         local cached = mp.get_property_number("demuxer-cache-time")
         if cached and cached > pos then
-            local cf = math.min(1, cached / duration)
-            add(shape(WHITE, 0x99, rounded(bar_x, bar_y, bar_w * cf, bar_h, bar_h / 2)))
+            local from, to = b.w * frac, b.w * math.min(1, cached / duration)
+            add(shape(WHITE, 0x99, rect(b.x + from, by, to - from, bh)))
         end
         if frac > 0 then
-            add(shape(ACCENT, 0, rounded(bar_x, bar_y, math.max(bar_h, bar_w * frac), bar_h, bar_h / 2)))
+            add(shape(ACCENT, 0, rounded(b.x, by, math.max(bh, b.w * frac), bh, bh / 2)))
         end
         for _, chapter in ipairs(mp.get_property_native("chapter-list") or {}) do
             local t = chapter.time or 0
             if t > 1 and t < duration - 1 then
-                add(shape(BLACK, 0x40, rounded(bar_x + bar_w * t / duration - 2, bar_y, 4, bar_h, 0)))
+                add(shape(BLACK, 0x40, rect(b.x + b.w * t / duration - 2, by, 4, bh)))
             end
         end
-        add(shape(ACCENT, 0, circle(bar_x + bar_w * frac, bar_y + bar_h / 2, 13)))
+        local kx = b.x + b.w * frac
+        if focus == "bar" then
+            add(outline(WHITE, 0, 3, circle(kx, by + bh / 2, 19)))
+        end
+        add(shape(ACCENT, 0, circle(kx, by + bh / 2, active and 16 or 13)))
 
-        add(text(bar_x, bar_y + 30, 7, 32, TEXT, 0, clock(pos), false))
-        add(text(bar_x + bar_w, bar_y + 30, 9, 32, TEXT_DIM, 0, "-" .. clock(duration - pos), false))
+        add(text(b.x, b.y + 28, 7, 32, TEXT, 0, clock(pos), false))
+        add(text(b.x + b.w, b.y + 28, 9, 32, TEXT_DIM, 0, "-" .. clock(duration - pos), false))
+
+        -- Time under the mouse while pointing at the bar.
+        if (hover == "bar" or dragging) and mouse and not menu then
+            local f = math.min(1, math.max(0, (mouse.x - b.x) / b.w))
+            local tx = math.min(math.max(b.x + b.w * f, b.x + 60), b.x + b.w - 60)
+            add(shape(BLACK, 0x40, rounded(tx - 60, b.y - 70, 120, 46, 12)))
+            add(label(tx, b.y - 47, 5, 28, TEXT, 0, clock(duration * f), true))
+        end
     elseif pos then
-        add(text(bar_x, bar_y + 30, 7, 32, TEXT, 0, clock(pos), false))
+        add(text(b.x, b.y + 28, 7, 32, TEXT, 0, clock(pos), false))
     end
 
-    -- Centre: buffering progress, or a pause badge while paused.
-    local cx, cy = W / 2, H / 2
-    if buffering then
+    -- Buttons; the focused or pointed-at one is filled with the accent colour.
+    local highlighted = menu and nil or (focus ~= "bar" and focus) or (hover ~= "bar" and hover)
+    for _, btn in ipairs(L.buttons) do
+        local on = btn.id == highlighted
+        if on then
+            add(shape(ACCENT, 0, circle(btn.x, btn.y, btn.r)))
+        else
+            add(shape(WHITE, btn.id == "play" and 0xC8 or 0xE0, circle(btn.x, btn.y, btn.r)))
+        end
+        draw_icon(add, btn.id, btn.x, btn.y, on and INK or TEXT)
+    end
+    if highlighted then
+        local btn = L.buttons[BUTTON_INDEX[highlighted]]
+        local s = caption(highlighted)
+        if btn.x > W / 2 + 200 then
+            add(text(W - pad, btn.y + btn.r + 14, 9, 26, TEXT, 0, truncate(s, 48), false))
+        else
+            add(text(btn.x, btn.y + btn.r + 14, 8, 26, TEXT, 0, truncate(s, 48), false))
+        end
+    end
+
+    if menu then
+        draw_menu(add, L)
+    elseif buffering then
+        local cx, cy = W / 2, (H - 300) / 2
         local pct = mp.get_property_number("cache-buffering-state")
         add(shape(BLACK, 0x60, rounded(cx - 170, cy - 44, 340, 88, 44)))
-        add(text(cx, cy, 5, 36, TEXT, 0, pct and string.format("Buffering %d%%", pct) or "Buffering…", true))
-    elseif paused then
-        add(shape(BLACK, 0x60, circle(cx, cy, 80)))
-        add(shape(TEXT, 0, rounded(cx - 26, cy - 30, 17, 60, 4)))
-        add(shape(TEXT, 0, rounded(cx + 9, cy - 30, 17, 60, 4)))
+        add(label(cx, cy, 5, 36, TEXT, 0, pct and string.format("Buffering %d%%", pct) or "Buffering…", true))
     end
 
     overlay.data = table.concat(out, "\n")
@@ -225,9 +543,23 @@ end
 
 ------------------------------------------------------------------ visibility
 
--- Redraws the time and seek bar while the controller is up.
-local tick = mp.add_periodic_timer(0.25, render)
+-- Redraws the time and seek bar once a second while the controller is up.
+local tick = mp.add_periodic_timer(1, render)
 tick:kill()
+
+-- Subtitles move up above the controls while they are shown.
+local SUB_POS_SHOWN = 64
+local sub_pos = nil -- the user's own sub-pos while moved
+
+local function lift_subtitles(up)
+    if up and not sub_pos then
+        sub_pos = mp.get_property_number("sub-pos", 100)
+        mp.set_property_number("sub-pos", math.min(sub_pos, SUB_POS_SHOWN))
+    elseif not up and sub_pos then
+        mp.set_property_number("sub-pos", sub_pos)
+        sub_pos = nil
+    end
+end
 
 local fade
 
@@ -243,6 +575,7 @@ local function fade_step()
         fade:kill()
         if opacity == 0 then
             tick:kill()
+            lift_subtitles(false)
         end
     end
 end
@@ -251,6 +584,9 @@ fade:kill()
 
 local function fade_to(value)
     target = value
+    if value > 0 then
+        lift_subtitles(true)
+    end
     if value > 0 then
         tick:resume()
     end
@@ -261,13 +597,18 @@ local function fade_to(value)
     end
 end
 
--- Stays up while paused or buffering.
+-- Stays up while paused, buffering, in a menu or dragging the seek bar.
 local function held()
-    return mp.get_property_bool("pause") or mp.get_property_bool("paused-for-cache")
+    return menu ~= nil or dragging or mp.get_property_bool("pause") or mp.get_property_bool("paused-for-cache")
+end
+
+local function shown()
+    return target > 0
 end
 
 local hide = mp.add_timeout(opts.timeout, function()
     if not held() then
+        focus = nil
         fade_to(0)
     end
 end)
@@ -279,6 +620,292 @@ local function reveal()
     hide:resume()
 end
 
+-------------------------------------------------------------------- actions
+
+local function seek(seconds)
+    mp.commandv("seek", tostring(seconds), "relative")
+end
+
+local function quit()
+    mp.commandv("quit")
+end
+
+local function close_menu()
+    menu = nil
+    reveal()
+end
+
+local function open_menu(kind)
+    local items = {}
+    if kind == "sub" then
+        local none = true
+        for _, t in ipairs(tracks("sub")) do
+            none = none and not t.selected
+        end
+        items[1] = { name = "Off", details = "", selected = none, id = "no" }
+    end
+    for _, t in ipairs(tracks(kind)) do
+        local name, details = track_text(t)
+        items[#items + 1] = { name = name, details = details, selected = t.selected, id = t.id }
+    end
+    if #items == 0 then
+        items[1] = { name = "No audio tracks", details = "", selected = false, id = nil }
+    end
+    local index = 1
+    for i, item in ipairs(items) do
+        if item.selected then
+            index = i
+        end
+    end
+    menu = { kind = kind, items = items, index = index, top = math.max(1, index - MENU_ROWS + 1) }
+    reveal()
+end
+
+local function menu_move(index)
+    index = math.max(1, math.min(#menu.items, index))
+    menu.index = index
+    if index < menu.top then
+        menu.top = index
+    elseif index >= menu.top + MENU_ROWS then
+        menu.top = index - MENU_ROWS + 1
+    end
+end
+
+local function menu_choose(index)
+    local item = menu.items[index]
+    if item and item.id ~= nil then
+        mp.set_property(menu.kind == "audio" and "aid" or "sid", tostring(item.id))
+    end
+    close_menu()
+end
+
+local function press(id)
+    if id == "back" then
+        seek(-BACK_SECONDS)
+    elseif id == "forward" then
+        seek(FORWARD_SECONDS)
+    elseif id == "play" then
+        mp.commandv("cycle", "pause")
+    elseif id == "audio" then
+        open_menu("audio")
+    elseif id == "subs" then
+        open_menu("sub")
+    elseif id == "stop" then
+        quit()
+    end
+end
+
+----------------------------------------------------------------------- keys
+
+local function on_menu_key(key)
+    if key == "up" then
+        menu_move(menu.index - 1)
+    elseif key == "down" then
+        menu_move(menu.index + 1)
+    elseif key == "select" then
+        menu_choose(menu.index)
+        return
+    elseif key == "back" or key == "left" then
+        close_menu()
+        return
+    elseif key == "stop" then
+        quit()
+        return
+    end
+    reveal()
+end
+
+local function on_key(key)
+    if menu then
+        on_menu_key(key)
+        return
+    end
+    if key == "back" or key == "stop" then
+        quit()
+        return
+    elseif key == "play" then
+        mp.set_property_bool("pause", false)
+    elseif key == "pause" then
+        mp.set_property_bool("pause", true)
+    elseif key == "playpause" then
+        mp.commandv("cycle", "pause")
+    elseif key == "rewind" then
+        seek(-BACK_SECONDS)
+    elseif key == "fastforward" then
+        seek(FORWARD_SECONDS)
+    elseif not shown() or focus == nil or focus == "bar" then
+        -- Not in the buttons: Left/Right seek, the rest moves into the controls.
+        if key == "left" then
+            seek(-BACK_SECONDS)
+        elseif key == "right" then
+            seek(FORWARD_SECONDS)
+        elseif key == "select" then
+            mp.commandv("cycle", "pause")
+            focus = "play"
+        elseif key == "up" then
+            focus = shown() and "bar" or "play"
+        elseif key == "down" then
+            focus = "play"
+        end
+    else
+        local i = BUTTON_INDEX[focus]
+        if key == "left" then
+            focus = BUTTONS[math.max(1, i - 1)].id
+        elseif key == "right" then
+            focus = BUTTONS[math.min(#BUTTONS, i + 1)].id
+        elseif key == "up" then
+            focus = "bar"
+        elseif key == "down" then
+            focus = nil
+            if not held() then
+                fade_to(0)
+                return
+            end
+        elseif key == "select" then
+            press(focus)
+            if menu then
+                return
+            end
+        end
+    end
+    reveal()
+end
+
+mp.register_script_message("jellyview-key", on_key)
+
+-- The same keys on a keyboard in mpv's window.
+local KEYS = {
+    UP = "up", DOWN = "down", LEFT = "left", RIGHT = "right",
+    ENTER = "select", KP_ENTER = "select", SPACE = "playpause",
+    ESC = "back", BS = "back", MBTN_BACK = "back",
+    PLAY = "play", PAUSE = "pause", PLAYPAUSE = "playpause", STOP = "stop",
+    PREV = "rewind", NEXT = "fastforward", REWIND = "rewind", FORWARD = "fastforward",
+}
+for name, key in pairs(KEYS) do
+    mp.add_forced_key_binding(name, "jellyview-" .. name:lower(), function()
+        on_key(key)
+    end, { repeatable = true })
+end
+
+----------------------------------------------------------------------- mouse
+
+local function canvas_mouse()
+    local m = mp.get_property_native("mouse-pos")
+    local dims = mp.get_property_native("osd-dimensions")
+    if not m or not dims or dims.w <= 0 or dims.h <= 0 then
+        return nil
+    end
+    return { x = m.x * (H * dims.w / dims.h) / dims.w, y = m.y * H / dims.h, hover = m.hover }
+end
+
+local function seek_to_mouse(exact)
+    local L, m = layout(), canvas_mouse()
+    local duration = mp.get_property_number("duration")
+    if not L or not m or not duration or duration <= 0 then
+        return
+    end
+    local f = math.min(1, math.max(0, (m.x - L.bar.x) / L.bar.w))
+    mp.commandv("seek", tostring(duration * f), exact and "absolute+exact" or "absolute+keyframes")
+end
+
+local last_render = 0
+local last_mouse
+
+mp.observe_property("mouse-pos", "native", function(_, m)
+    if not m then
+        return
+    end
+    local key = m.x .. "," .. m.y
+    local moved = last_mouse and last_mouse ~= key
+    last_mouse = key
+    if not moved then
+        return
+    end
+    mouse = canvas_mouse()
+    local L = layout()
+    if L and mouse and mouse.hover ~= false then
+        if menu then
+            local row = menu_row_at(L, mouse)
+            if row then
+                menu.index = row
+            end
+            hover = nil
+        else
+            hover = button_at(L, mouse) or (bar_hit(L, mouse) and "bar") or nil
+        end
+    else
+        hover = nil
+    end
+    if dragging then
+        seek_to_mouse(false)
+    end
+    reveal()
+    -- Pointer feedback at most 30 times a second.
+    local now = mp.get_time()
+    if opacity > 0 and now - last_render >= FRAME then
+        last_render = now
+        render()
+    end
+end)
+
+mp.add_forced_key_binding("MBTN_LEFT", "jellyview-click", function(e)
+    if e.event == "up" then
+        if dragging then
+            dragging = false
+            seek_to_mouse(true)
+            reveal()
+        end
+        return
+    end
+    -- "press" is a click reported in one event (e.g. from `keypress`).
+    if e.event ~= "down" and e.event ~= "press" then
+        return
+    end
+    local L, m = layout(), canvas_mouse()
+    if not L or not m then
+        return
+    end
+    if not shown() then
+        reveal()
+        return
+    end
+    if menu then
+        local row = menu_row_at(L, m)
+        local M = L.menu
+        if row then
+            menu_choose(row)
+        elseif m.x < M.x or m.x > M.x + M.w or m.y < M.y or m.y > M.y + M.h then
+            close_menu()
+        end
+        return
+    end
+    local id = button_at(L, m)
+    if id then
+        focus = nil
+        press(id)
+        if not menu then
+            reveal()
+        end
+    elseif bar_hit(L, m) then
+        dragging = e.event == "down"
+        seek_to_mouse(not dragging)
+        reveal()
+    else
+        mp.commandv("cycle", "pause")
+    end
+end, { complex = true })
+
+for _, name in ipairs({ "WHEEL_UP", "WHEEL_DOWN" }) do
+    mp.add_forced_key_binding(name, "jellyview-" .. name:lower(), function()
+        if menu then
+            menu_move(menu.index + (name == "WHEEL_UP" and -1 or 1))
+            reveal()
+        end
+    end)
+end
+
+------------------------------------------------------------------- events
+
 mp.register_event("file-loaded", reveal)
 mp.register_event("seek", reveal)
 mp.register_event("playback-restart", function()
@@ -286,38 +913,32 @@ mp.register_event("playback-restart", function()
         render()
     end
 end)
-mp.observe_property("pause", "bool", function(_, paused)
-    if paused then
-        hide:kill()
-        fade_to(1)
-    elseif opacity > 0 then
-        reveal()
-    end
-end)
-mp.observe_property("paused-for-cache", "bool", function(_, buffering)
-    if buffering then
-        hide:kill()
-        fade_to(1)
-    elseif opacity > 0 then
-        reveal()
-    end
-end)
+for _, prop in ipairs({ "pause", "paused-for-cache" }) do
+    mp.observe_property(prop, "bool", function(_, on)
+        if on then
+            hide:kill()
+            fade_to(1)
+        elseif opacity > 0 then
+            reveal()
+        end
+    end)
+end
 mp.observe_property("osd-dimensions", "native", function()
     if opacity > 0 then
         render()
     end
 end)
 
-local last_mouse
-mp.observe_property("mouse-pos", "native", function(_, m)
-    if not m then
+-- External subtitle files from the server, added before mpv picks the tracks so
+-- they take part in choosing one by language.
+mp.add_hook("on_preloaded", 50, function()
+    if opts.subs == "" then
         return
     end
-    local key = m.x .. "," .. m.y
-    if last_mouse and last_mouse ~= key then
-        reveal()
+    local list = utils.parse_json(opts.subs)
+    for _, s in ipairs(list or {}) do
+        mp.commandv("sub-add", s.url, "auto", s.title or "", s.lang or "")
     end
-    last_mouse = key
 end)
 
 -- `script-message reveal` shows the controller, e.g. from Jellyview over IPC.

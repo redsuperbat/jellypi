@@ -8,13 +8,14 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use crate::config;
 use crate::hwdec::{self, DecodeCaps};
-use crate::jellyfin::{Client, Item, PlaybackReport, TICKS_PER_SECOND};
+use crate::jellyfin::{Client, Item, PlaybackReport, TICKS_PER_SECOND, UserConfiguration};
 use crate::net;
 
 pub enum PlayEvent {
@@ -53,7 +54,96 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 /// mpv status line we ask for: position in seconds and pause state ("yes"/"no").
 const STATUS_PREFIX: &str = "JV_POS ";
 
-fn mpv_args(command: &mut Command, item: &Item, from_start: bool, caps: &DecodeCaps) {
+/// Jellyview's controller runs in the current mpv, so the remote's buttons go to
+/// it (see [`remote_key`]) instead of straight to mpv.
+static CONTROLLER: AtomicBool = AtomicBool::new(false);
+
+/// Whether the playing mpv runs Jellyview's controller.
+pub fn has_controller() -> bool {
+    CONTROLLER.load(Ordering::Relaxed)
+}
+
+/// Passes a remote button to the controller, e.g. "left" or "select".
+pub fn remote_key(key: &str) -> std::io::Result<()> {
+    send_command(&["script-message", "jellyview-key", key])
+}
+
+/// What the server knows that mpv can't find in the file itself.
+#[derive(Default)]
+struct ServerInfo {
+    /// Subtitle files stored next to the video, as JSON for the controller.
+    external_subs: Option<String>,
+    preferences: Option<UserConfiguration>,
+}
+
+fn server_info(client: &Client, item: &Item) -> ServerInfo {
+    let external_subs = match client.media_streams(&item.id) {
+        Ok(streams) => {
+            let subs: Vec<_> = streams
+                .iter()
+                .filter(|s| s.kind == "Subtitle" && s.is_external)
+                .map(|s| {
+                    serde_json::json!({
+                        "url": client.subtitle_url(item, s),
+                        "title": s.title.clone().or_else(|| s.display_title.clone()).unwrap_or_default(),
+                        "lang": s.language.clone().unwrap_or_default(),
+                    })
+                })
+                .collect();
+            (!subs.is_empty()).then(|| serde_json::Value::from(subs).to_string())
+        }
+        Err(err) => {
+            log::warn!("could not list {}'s streams: {err:#}", item.name);
+            None
+        }
+    };
+    let preferences = client
+        .user_configuration()
+        .inspect_err(|err| log::warn!("could not read playback preferences: {err:#}"))
+        .ok();
+    ServerInfo {
+        external_subs,
+        preferences,
+    }
+}
+
+/// mpv options for the user's audio and subtitle preferences in Jellyfin.
+fn language_args(prefs: &UserConfiguration) -> Vec<String> {
+    let lang = |l: &Option<String>| l.as_deref().filter(|l| !l.is_empty()).map(str::to_string);
+    let mut args = Vec::new();
+    if let Some(audio) = lang(&prefs.audio_language_preference) {
+        args.push(format!("--alang={audio}"));
+    }
+    let subs = lang(&prefs.subtitle_language_preference);
+    match prefs.subtitle_mode.as_deref() {
+        Some("None") => args.push("--sid=no".into()),
+        Some("Always") => {
+            args.extend(subs.map(|l| format!("--slang={l}")));
+            args.push("--subs-with-matching-audio=yes".into());
+            args.push("--subs-fallback=yes".into());
+        }
+        Some("OnlyForced") => {
+            args.push("--subs-fallback=no".into());
+            args.push("--subs-fallback-forced=always".into());
+        }
+        // Subtitles only when the audio isn't in the preferred language.
+        Some("Smart") => {
+            args.extend(subs.map(|l| format!("--slang={l}")));
+            args.push("--subs-with-matching-audio=forced".into());
+        }
+        // "Default": the file's default and forced flags decide.
+        _ => {}
+    }
+    args
+}
+
+fn mpv_args(
+    command: &mut Command,
+    item: &Item,
+    from_start: bool,
+    caps: &DecodeCaps,
+    info: &ServerInfo,
+) {
     let title = match &item.series_name {
         Some(series) => format!("{series} - {}", item.name),
         None => item.name.clone(),
@@ -80,16 +170,29 @@ fn mpv_args(command: &mut Command, item: &Item, from_start: bool, caps: &DecodeC
     }
     // Jellyview's own controller replaces mpv's OSC and seek bar. It shows the
     // title on start, so mpv's "playing" message is left off too.
-    if let Some(script) = config::mpv_osc_script() {
+    let controller = config::mpv_osc_script();
+    CONTROLLER.store(controller.is_some() && cfg!(unix), Ordering::Relaxed);
+    if let Some(script) = controller {
         command.args(["--osc=no", "--osd-bar=no"]);
         command.arg(format!("--script={}", script.display()));
         // `-append` takes the value verbatim, so commas in titles are fine.
-        command.arg(format!("--script-opts-append=jellyview-title={}", item.name));
+        command.arg(format!(
+            "--script-opts-append=jellyview-title={}",
+            item.name
+        ));
         if let Some(subtitle) = item.subtitle() {
-            command.arg(format!("--script-opts-append=jellyview-subtitle={subtitle}"));
+            command.arg(format!(
+                "--script-opts-append=jellyview-subtitle={subtitle}"
+            ));
+        }
+        if let Some(subs) = &info.external_subs {
+            command.arg(format!("--script-opts-append=jellyview-subs={subs}"));
         }
     } else {
         command.arg("--osd-playing-msg=${media-title}");
+    }
+    if let Some(prefs) = &info.preferences {
+        command.args(language_args(prefs));
     }
     // Lets Jellyview drive mpv from the TV remote (see `send_command`).
     if cfg!(unix) {
@@ -130,7 +233,8 @@ fn run(
 
     let mut command = hwdec::player_command(&player);
     if is_mpv {
-        mpv_args(&mut command, item, from_start, caps);
+        let info = server_info(client, item);
+        mpv_args(&mut command, item, from_start, caps, &info);
     }
     if let Ok(extra) = std::env::var("JELLYVIEW_PLAYER_ARGS") {
         command.args(extra.split_whitespace());
@@ -219,6 +323,7 @@ fn run(
     }
 
     let status = child.wait()?;
+    CONTROLLER.store(false, Ordering::Relaxed);
     // Saves the resume point, or marks the item played near the end.
     client.report_playback("/Stopped", &report);
     if !status.success() {
@@ -267,7 +372,31 @@ fn parse_video_codec(line: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_video_codec;
+    use super::{language_args, parse_video_codec};
+    use crate::jellyfin::UserConfiguration;
+
+    fn prefs(mode: &str) -> UserConfiguration {
+        UserConfiguration {
+            audio_language_preference: Some("eng".into()),
+            subtitle_language_preference: Some("swe".into()),
+            subtitle_mode: Some(mode.into()),
+        }
+    }
+
+    #[test]
+    fn maps_jellyfin_subtitle_modes() {
+        assert_eq!(language_args(&prefs("None")), ["--alang=eng", "--sid=no"]);
+        assert_eq!(
+            language_args(&prefs("Smart")),
+            [
+                "--alang=eng",
+                "--slang=swe",
+                "--subs-with-matching-audio=forced"
+            ]
+        );
+        assert_eq!(language_args(&prefs("Default")), ["--alang=eng"]);
+        assert!(language_args(&UserConfiguration::default()).is_empty());
+    }
 
     #[test]
     fn parses_mpv_video_line() {

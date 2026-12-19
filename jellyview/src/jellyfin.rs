@@ -61,6 +61,42 @@ pub struct Item {
     pub parent_thumb_image_tag: Option<String>,
     pub genres: Vec<String>,
     pub user_data: Option<UserData>,
+    /// Only filled by [`Client::media_streams`].
+    pub media_streams: Vec<MediaStream>,
+}
+
+/// One video, audio or subtitle stream of an item's file, or a subtitle file
+/// stored next to it on the server (`is_external`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MediaStream {
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub index: i32,
+    pub codec: Option<String>,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub display_title: Option<String>,
+    pub is_external: bool,
+    pub is_forced: bool,
+}
+
+/// The user's playback preferences from their Jellyfin profile.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UserConfiguration {
+    /// ISO 639-2 code, e.g. "eng"; empty or None for no preference.
+    pub audio_language_preference: Option<String>,
+    pub subtitle_language_preference: Option<String>,
+    /// "Default", "Always", "OnlyForced", "None" or "Smart".
+    pub subtitle_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UserDto {
+    #[serde(default)]
+    configuration: UserConfiguration,
 }
 
 /// The kinds of artwork Jellyfin keeps per item.
@@ -514,6 +550,55 @@ impl Client {
             s.server,
             urlencoding::encode(&s.token)
         )
+    }
+
+    /// The streams in an item's file plus the server's external subtitle files.
+    pub fn media_streams(&self, id: &str) -> Result<Vec<MediaStream>> {
+        let items = self.get_items(
+            "/Items",
+            &[
+                ("userId", &self.session.user_id),
+                ("ids", id),
+                ("fields", "MediaStreams"),
+            ],
+        )?;
+        Ok(items
+            .into_iter()
+            .next()
+            .map(|i| i.media_streams)
+            .unwrap_or_default())
+    }
+
+    /// An external subtitle file in its own format, for the player to load.
+    pub fn subtitle_url(&self, item: &Item, stream: &MediaStream) -> String {
+        let s = &self.session;
+        let format = match stream.codec.as_deref().unwrap_or("srt") {
+            "subrip" => "srt",
+            "webvtt" => "vtt",
+            "pgssub" => "sup",
+            other => other,
+        };
+        let id = urlencoding::encode(&item.id);
+        format!(
+            "{}/Videos/{id}/{id}/Subtitles/{}/Stream.{format}?api_key={}",
+            s.server,
+            stream.index,
+            urlencoding::encode(&s.token)
+        )
+    }
+
+    /// The user's playback preferences (audio and subtitle languages).
+    pub fn user_configuration(&self) -> Result<UserConfiguration> {
+        let s = &self.session;
+        let path = format!("/Users/{}", s.user_id);
+        let mut response = self
+            .agent
+            .get(format!("{}{path}", s.server))
+            .header("Authorization", auth_header(&s.device_id, Some(&s.token)))
+            .call()
+            .with_context(|| format!("GET {path} failed"))?;
+        let user: UserDto = response.body_mut().read_json()?;
+        Ok(user.configuration)
     }
 
     /// Fetches one item fresh (e.g. to update its resume position after playback).

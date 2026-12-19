@@ -981,8 +981,35 @@ impl JellyView {
         }
     }
 
-    /// While mpv plays, the remote controls it over mpv's IPC socket.
+    /// While mpv plays, the remote controls it over mpv's IPC socket: through
+    /// Jellyview's controller (seek bar, buttons, track menus) when it runs,
+    /// otherwise with plain mpv commands.
     fn control_player(&mut self, key: RemoteKey, cx: &mut Context<Self>) {
+        if key == RemoteKey::Home {
+            self.stop_playback(cx);
+            return;
+        }
+        if player::has_controller() {
+            let name = match key {
+                RemoteKey::Up => "up",
+                RemoteKey::Down => "down",
+                RemoteKey::Left => "left",
+                RemoteKey::Right => "right",
+                RemoteKey::Select => "select",
+                RemoteKey::Back => "back",
+                RemoteKey::Play => "play",
+                RemoteKey::Pause => "pause",
+                RemoteKey::PlayPause => "playpause",
+                RemoteKey::Stop => "stop",
+                RemoteKey::Rewind => "rewind",
+                RemoteKey::FastForward => "fastforward",
+                RemoteKey::Home => unreachable!(),
+            };
+            if let Err(err) = player::remote_key(name) {
+                log::warn!("could not send {name:?} to mpv: {err}");
+            }
+            return;
+        }
         let command: &[&str] = match key {
             RemoteKey::Select | RemoteKey::PlayPause => &["cycle", "pause"],
             RemoteKey::Play => &["set", "pause", "no"],
