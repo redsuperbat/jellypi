@@ -93,6 +93,15 @@
     environment = {
       RUST_LOG = "jellyview=info";
       JELLYVIEW_PLAYER = lib.getExe pkgs.mpv-rpi;
+      # Jellyview (GPUI) draws its mouse cursor from a cursor theme; without one
+      # it sets none, and after mpv hides the cursor it stays invisible.
+      XCURSOR_THEME = "Vanilla-DMZ";
+      # Kernel 6.18.65 bug (raspberrypi/linux#7816, fixed in c9052a6, not yet in a
+      # release): when cage hands a fullscreen video buffer straight to the
+      # display controller, the Pi 4 shows a stale bounce-buffer copy instead
+      # (the picture freezes or turns purple after a while). Composite instead.
+      # Drop this once the kernel is newer than stable_20261127.
+      WLR_SCENE_DISABLE_DIRECT_SCANOUT = "1";
     };
   };
   # Restart the client if it crashes or is quit
@@ -126,7 +135,13 @@
   # The vc4 KMS driver exposes /dev/cec0; let the tv user open it.
   # Debugging over SSH: `jellyview --check-hwdec`, `v4l2-ctl --list-devices`,
   # `cec-ctl -d /dev/cec0 --monitor`.
-  environment.systemPackages = [pkgs.jellyview pkgs.mpv-rpi pkgs.libcec pkgs.v4l-utils];
+  environment.systemPackages = [
+    pkgs.jellyview
+    pkgs.mpv-rpi
+    pkgs.vanilla-dmz # cursor theme, see XCURSOR_THEME above
+    pkgs.libcec
+    pkgs.v4l-utils
+  ];
   services.udev.extraRules = ''
     KERNEL=="cec[0-9]*", GROUP="video", MODE="0660"
     # The kernel also turns the TV remote's buttons into key presses on a
