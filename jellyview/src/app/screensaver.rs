@@ -75,6 +75,7 @@ impl JellyView {
     /// Called every [`TICK`]: starts the screensaver once idle long enough, and
     /// moves it to the next slide when it's time.
     pub(super) fn on_idle_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tick_up_next(window, cx);
         if self.now_playing.is_some() {
             // Idle time starts again when playback ends.
             self.last_input = Instant::now();

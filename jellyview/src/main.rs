@@ -7,6 +7,7 @@
 mod app;
 mod assets;
 mod backdrop;
+mod cast;
 mod cec;
 mod config;
 mod hwdec;

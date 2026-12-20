@@ -47,6 +47,7 @@ pub struct Item {
     pub production_year: Option<i32>,
     pub run_time_ticks: Option<i64>,
     pub series_name: Option<String>,
+    pub series_id: Option<String>,
     pub index_number: Option<i32>,
     pub parent_index_number: Option<i32>,
     pub community_rating: Option<f32>,
@@ -325,6 +326,11 @@ pub struct PlaybackReport {
     pub item_id: String,
     pub position_ticks: i64,
     pub paused: bool,
+    /// mpv's volume, 0 to 100.
+    pub volume: i32,
+    pub muted: bool,
+    /// The playing item, then what plays after it.
+    pub queue: Vec<String>,
 }
 
 /// Fields requested for every item listing.
@@ -347,8 +353,17 @@ fn agent() -> Agent {
         .into()
 }
 
+/// The name Jellyfin's apps show for this player: the machine's hostname.
+fn device_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|name| name.trim().replace('"', ""))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| std::env::consts::OS.to_string())
+}
+
 fn auth_header(device_id: &str, token: Option<&str>) -> String {
-    let device = std::env::consts::OS;
+    let device = device_name();
     let mut header = format!(
         r#"MediaBrowser Client="{CLIENT_NAME}", Device="{device}", DeviceId="{device_id}", Version="{CLIENT_VERSION}""#
     );
@@ -835,6 +850,77 @@ impl Client {
         )
     }
 
+    /// Items by id, in the order given (the server returns them in its own).
+    pub fn items(&self, ids: &[String]) -> Result<Vec<Item>> {
+        let joined = ids.join(",");
+        let mut items = self.get_items(
+            "/Items",
+            &[
+                ("userId", &self.session.user_id),
+                ("ids", &joined),
+                ("fields", ITEM_FIELDS),
+                ("enableImageTypes", IMAGE_TYPES),
+            ],
+        )?;
+        items.sort_by_key(|item| ids.iter().position(|id| *id == item.id));
+        Ok(items)
+    }
+
+    /// The episode after `episode` in its series, across seasons; None after the
+    /// last one.
+    pub fn next_episode(&self, episode: &Item) -> Result<Option<Item>> {
+        let Some(series) = &episode.series_id else {
+            return Ok(None);
+        };
+        let episodes = self.get_items(
+            &format!("/Shows/{series}/Episodes"),
+            &[
+                ("userId", &self.session.user_id),
+                ("startItemId", &episode.id),
+                ("isMissing", "false"),
+                ("limit", "2"),
+                ("fields", ITEM_FIELDS),
+                ("enableImageTypes", IMAGE_TYPES),
+            ],
+        )?;
+        Ok(episodes.into_iter().find(|e| e.id != episode.id))
+    }
+
+    /// Tells the server this session can be controlled remotely: Jellyfin's
+    /// apps then list it as a player to play to (see [`crate::cast`]).
+    pub fn post_capabilities(&self, commands: &[&str]) -> Result<()> {
+        let s = &self.session;
+        self.agent
+            .post(format!("{}/Sessions/Capabilities/Full", s.server))
+            .header("Authorization", auth_header(&s.device_id, Some(&s.token)))
+            .send_json(serde_json::json!({
+                "PlayableMediaTypes": ["Video", "Audio"],
+                "SupportedCommands": commands,
+                "SupportsMediaControl": true,
+            }))
+            .context("posting capabilities failed")?;
+        Ok(())
+    }
+
+    /// The server's WebSocket for this session's remote control messages.
+    pub fn socket_url(&self) -> String {
+        let s = &self.session;
+        let base = match s.server.split_once("://") {
+            Some(("https", rest)) => format!("wss://{rest}"),
+            Some((_, rest)) => format!("ws://{rest}"),
+            None => format!("ws://{}", s.server),
+        };
+        format!(
+            "{base}/socket?deviceId={}",
+            urlencoding::encode(&s.device_id)
+        )
+    }
+
+    /// The Authorization header that signs requests in as this session.
+    pub fn authorization(&self) -> String {
+        auth_header(&self.session.device_id, Some(&self.session.token))
+    }
+
     /// Reports playback state so resume points and "played" marks stay in sync.
     /// `event` is "" (started), "/Progress" or "/Stopped".
     pub fn report_playback(&self, event: &str, report: &PlaybackReport) {
@@ -846,6 +932,12 @@ impl Client {
             "PlayMethod": "DirectPlay",
             "CanSeek": true,
             "IsPaused": report.paused,
+            "VolumeLevel": report.volume,
+            "IsMuted": report.muted,
+            // What Jellyfin's apps show as this player's queue.
+            "NowPlayingQueue": report.queue.iter().map(|id| {
+                serde_json::json!({ "Id": id, "PlaylistItemId": id })
+            }).collect::<Vec<_>>(),
         });
         let result = self
             .agent

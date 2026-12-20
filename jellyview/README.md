@@ -5,6 +5,9 @@
 A Jellyfin client written in Rust with [GPUI](https://gpui.rs) that plays through mpv, always
 from the original file.
 
+When an episode plays to the end, the next one starts after a 10-second countdown. Jellyfin's
+apps list Jellyview as a player to play to and can control it, as with a Chromecast.
+
 ## Development
 
 ```sh

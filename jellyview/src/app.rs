@@ -5,6 +5,10 @@
 //! pages show the highlighted item's backdrop behind its logo, details and the
 //! rows of cards, fading into the background. Left idle, a screensaver shows
 //! a montage of backdrops (see `screensaver`).
+//!
+//! When an episode or a queued item plays to the end, the next one is offered
+//! with a countdown (`up_next`); Jellyfin's apps can play to Jellyview and
+//! control it (`casting`).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -17,7 +21,7 @@ use futures::StreamExt as _;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
     KeyDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, ScrollHandle, ScrollStrategy,
-    SharedString, Size, Subscription, UniformListScrollHandle, Window, actions, div, img,
+    SharedString, Size, Subscription, Task, UniformListScrollHandle, Window, actions, div, img,
     prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 
@@ -29,16 +33,19 @@ use crate::hwdec;
 use crate::image_cache::lru_image_cache;
 use crate::jellyfin::{self, Client, ImageRef, ImageSize, Item, TICKS_PER_SECOND};
 use crate::net;
-use crate::player::{self, PlayEvent};
+use crate::player::{self, PlayEvent, Start};
 use crate::text_field::{FieldEvent, TextField};
 use crate::theme::*;
 use crate::ui::{self, ButtonStyle};
 
+mod casting;
 mod screensaver;
 mod sign_in;
+mod up_next;
 
 use screensaver::Screensaver;
 use sign_in::{LoginServer, QuickConnectState};
+use up_next::UpNext;
 
 actions!(jellyview, [Quit, Back, Refresh, HideCursor]);
 
@@ -233,6 +240,7 @@ struct HomeRow {
 
 /// The item currently playing in the external player.
 struct NowPlaying {
+    item: Item,
     title: SharedString,
     decoder: Option<SharedString>,
     pid: Option<u32>,
@@ -318,6 +326,18 @@ pub struct JellyView {
     screensaver_loading: bool,
     /// Bumped on waking up, which drops a fetch still running.
     screensaver_generation: usize,
+
+    /// What plays after the playing item, e.g. the rest of what an app played
+    /// to Jellyview.
+    queue: Vec<Item>,
+    /// The next item, offered with a countdown after one played to the end.
+    up_next: Option<UpNext>,
+    /// Bumped when the offer is made or dropped, which drops a lookup still running.
+    up_next_generation: usize,
+    /// Plays once the player that is being stopped has quit.
+    pending_play: Option<(Item, Start, Vec<Item>)>,
+    /// Listens for Jellyfin's apps (see `casting`); dropped on sign-out.
+    cast_listener: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -395,6 +415,11 @@ impl JellyView {
             screensaver: None,
             screensaver_loading: false,
             screensaver_generation: 0,
+            queue: Vec::new(),
+            up_next: None,
+            up_next_generation: 0,
+            pending_play: None,
+            cast_listener: None,
             _subscriptions: subscriptions,
         };
         Self::check_hardware_decoding(cx);
@@ -403,6 +428,7 @@ impl JellyView {
 
         if let Some(session) = saved {
             this.client = Some(Client::new(session));
+            this.listen_for_cast(window, cx);
             this.connect(window, cx);
             window.focus(&focus_handle, cx);
         } else {
@@ -428,6 +454,8 @@ impl JellyView {
         self.hovered = None;
         self.search_field.update(cx, |f, cx| f.clear(cx));
         self.connecting = None;
+        self.cast_listener = None;
+        self.clear_queue();
         self.wake(cx);
         self.start_sign_in(window, cx);
         cx.notify();
@@ -742,6 +770,9 @@ impl JellyView {
         if self.wake(cx) {
             return;
         }
+        if self.up_next.is_some() {
+            return self.clear_queue_and_notify(cx);
+        }
         if self.client.is_none() {
             if self.login_server.is_some() {
                 self.pick_server(window, cx);
@@ -872,21 +903,47 @@ impl JellyView {
 
     // ------------------------------------------------------------ playback
 
+    /// Plays `item` from the page's buttons; nothing is queued after it.
     fn play(&mut self, item: &Item, from_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let start = if from_start {
+            Start::from_beginning()
+        } else {
+            Start::resume()
+        };
+        self.start_playback(item.clone(), start, Vec::new(), window, cx);
+    }
+
+    /// Plays `item`, then offers `queue` one by one. Something already playing
+    /// is stopped first.
+    fn start_playback(
+        &mut self,
+        item: Item,
+        start: Start,
+        queue: Vec<Item>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.wake(cx);
+        self.up_next = None;
+        self.up_next_generation += 1;
         if self.now_playing.is_some() {
+            self.pending_play = Some((item, start, queue));
+            self.stop_playback(cx);
             return;
         }
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.set_queue(queue);
         let title = item.name.clone();
         self.now_playing = Some(NowPlaying {
+            item: item.clone(),
             title: title.clone().into(),
             decoder: None,
             pid: None,
         });
         cx.notify();
-        let mut events = player::spawn(client, item.clone(), from_start);
+        let mut events = player::spawn(client, item, start);
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
                 let alive = this
@@ -914,6 +971,10 @@ impl JellyView {
                 if let Some(np) = &mut self.now_playing {
                     np.pid = Some(pid);
                 }
+                if self.pending_play.is_some() {
+                    // Asked to play something else while this one was starting.
+                    self.stop_playback(cx);
+                }
             }
             PlayEvent::Decoder {
                 codec,
@@ -940,13 +1001,21 @@ impl JellyView {
                 }
             }
             PlayEvent::Failed(message) => self.show_toast(message, true, cx),
-            PlayEvent::Finished => {
-                self.now_playing = None;
+            PlayEvent::Finished { ended } => {
+                let finished = self.now_playing.take().map(|np| np.item);
+                if let Some((item, start, queue)) = self.pending_play.take() {
+                    self.start_playback(item, start, queue, window, cx);
+                    return;
+                }
                 // Come back to the front and pick up the new resume position.
                 cx.activate(true);
                 window.activate_window();
                 window.focus(&self.focus_handle, cx);
                 self.reload_after_playback(window, cx);
+                match finished {
+                    Some(item) if ended => self.offer_next(item, cx),
+                    _ => self.clear_queue(),
+                }
             }
         }
         cx.notify();
@@ -1119,6 +1188,9 @@ impl JellyView {
         if self.now_playing.is_some() {
             self.control_player(key, cx);
             return;
+        }
+        if self.up_next.is_some() {
+            return self.on_remote_up_next(key, window, cx);
         }
         if self.client.is_none() {
             return self.on_remote_sign_in(key, window, cx);
@@ -2510,6 +2582,9 @@ impl Render for JellyView {
                 } else {
                     this.child(self.render_login(cx))
                 }
+            })
+            .when(logged_in && self.up_next.is_some(), |this| {
+                this.child(self.render_up_next(cx))
             })
             .when_some(
                 self.now_playing

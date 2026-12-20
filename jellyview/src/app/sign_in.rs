@@ -453,6 +453,7 @@ impl JellyView {
             f.push_str(&session.user_name, cx);
         });
         self.client = Some(Client::new(session));
+        self.listen_for_cast(window, cx);
         self.views = Loadable::Loading;
         self.stack.clear();
         self.load_home(window, cx);

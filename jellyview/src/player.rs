@@ -8,6 +8,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,9 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use crate::config;
 use crate::hwdec::{self, DecodeCaps};
-use crate::jellyfin::{Client, Item, PlaybackReport, TICKS_PER_SECOND, UserConfiguration};
+use crate::jellyfin::{
+    Client, Item, MediaStream, PlaybackReport, TICKS_PER_SECOND, UserConfiguration,
+};
 use crate::net;
 
 pub enum PlayEvent {
@@ -32,26 +35,109 @@ pub enum PlayEvent {
         expected_hw: bool,
     },
     Failed(String),
-    Finished,
+    /// The player is gone. `ended`: it played to the end of the file, rather
+    /// than being stopped.
+    Finished {
+        ended: bool,
+    },
 }
 
-pub fn spawn(client: Client, item: Item, from_start: bool) -> UnboundedReceiver<PlayEvent> {
+/// Where playback starts, and which tracks it starts with.
+#[derive(Clone, Debug, Default)]
+pub struct Start {
+    /// From the beginning instead of the resume point.
+    pub from_start: bool,
+    /// Overrides the resume point.
+    pub position_ticks: Option<i64>,
+    /// Jellyfin stream indexes; -1 turns subtitles off.
+    pub audio_index: Option<i32>,
+    pub subtitle_index: Option<i32>,
+}
+
+impl Start {
+    pub fn resume() -> Self {
+        Self::default()
+    }
+
+    pub fn from_beginning() -> Self {
+        Self {
+            from_start: true,
+            ..Self::default()
+        }
+    }
+
+    /// Ticks to start at, given the item's resume point.
+    fn position(&self, item: &Item) -> i64 {
+        match self.position_ticks {
+            Some(ticks) => ticks,
+            None if self.from_start => 0,
+            None => item.resume_position_ticks(),
+        }
+    }
+}
+
+/// Items queued after the playing one, reported to the server so Jellyfin's
+/// apps show the queue.
+static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_queue(ids: Vec<String>) {
+    if let Ok(mut queue) = QUEUE.lock() {
+        *queue = ids;
+    }
+}
+
+pub fn spawn(client: Client, item: Item, start: Start) -> UnboundedReceiver<PlayEvent> {
     let (tx, rx) = unbounded();
     std::thread::Builder::new()
         .name("jellyview-player".into())
         .spawn(move || {
-            if let Err(err) = run(&client, &item, from_start, &tx) {
+            let ended = run(&client, &item, &start, &tx).unwrap_or_else(|err| {
                 let _ = tx.unbounded_send(PlayEvent::Failed(format!("{err:#}")));
-            }
-            let _ = tx.unbounded_send(PlayEvent::Finished);
+                false
+            });
+            let _ = tx.unbounded_send(PlayEvent::Finished { ended });
         })
         .expect("failed to spawn player thread");
     rx
 }
 
+/// mpv's track id for Jellyfin's stream `index` of `kind` ("Audio" or
+/// "Subtitle"). Embedded tracks count from 1 in file order; external subtitle
+/// files come after them, in the order the controller adds them. A negative
+/// index turns the track off.
+pub fn mpv_track_id(streams: &[MediaStream], kind: &str, index: i32) -> Option<String> {
+    if index < 0 {
+        return Some("no".into());
+    }
+    let target = streams
+        .iter()
+        .find(|s| s.kind == kind && s.index == index)?;
+    let mut embedded: Vec<i32> = streams
+        .iter()
+        .filter(|s| s.kind == kind && !s.is_external)
+        .map(|s| s.index)
+        .collect();
+    embedded.sort_unstable();
+    let id = if target.is_external {
+        // Only subtitle files are added to mpv (see `server_info`).
+        if kind != "Subtitle" {
+            return None;
+        }
+        let position = streams
+            .iter()
+            .filter(|s| s.kind == kind && s.is_external)
+            .position(|s| s.index == index)?;
+        embedded.len() + position + 1
+    } else {
+        embedded.iter().position(|&i| i == index)? + 1
+    };
+    Some(id.to_string())
+}
+
 /// How often playback progress is sent to the server.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
-/// mpv status line we ask for: position in seconds and pause state ("yes"/"no").
+/// mpv status line we ask for: position in seconds, pause state ("yes"/"no"),
+/// volume and mute.
 const STATUS_PREFIX: &str = "JV_POS ";
 
 /// Jellyview's controller runs in the current mpv, so the remote's buttons go to
@@ -74,29 +160,26 @@ struct ServerInfo {
     /// Subtitle files stored next to the video, as JSON for the controller.
     external_subs: Option<String>,
     preferences: Option<UserConfiguration>,
+    streams: Vec<MediaStream>,
 }
 
 fn server_info(client: &Client, item: &Item) -> ServerInfo {
-    let external_subs = match client.media_streams(&item.id) {
-        Ok(streams) => {
-            let subs: Vec<_> = streams
-                .iter()
-                .filter(|s| s.kind == "Subtitle" && s.is_external)
-                .map(|s| {
-                    serde_json::json!({
-                        "url": client.subtitle_url(item, s),
-                        "title": s.title.clone().or_else(|| s.display_title.clone()).unwrap_or_default(),
-                        "lang": s.language.clone().unwrap_or_default(),
-                    })
-                })
-                .collect();
-            (!subs.is_empty()).then(|| serde_json::Value::from(subs).to_string())
-        }
-        Err(err) => {
-            log::warn!("could not list {}'s streams: {err:#}", item.name);
-            None
-        }
-    };
+    let streams = client
+        .media_streams(&item.id)
+        .inspect_err(|err| log::warn!("could not list {}'s streams: {err:#}", item.name))
+        .unwrap_or_default();
+    let subs: Vec<_> = streams
+        .iter()
+        .filter(|s| s.kind == "Subtitle" && s.is_external)
+        .map(|s| {
+            serde_json::json!({
+                "url": client.subtitle_url(item, s),
+                "title": s.title.clone().or_else(|| s.display_title.clone()).unwrap_or_default(),
+                "lang": s.language.clone().unwrap_or_default(),
+            })
+        })
+        .collect();
+    let external_subs = (!subs.is_empty()).then(|| serde_json::Value::from(subs).to_string());
     let preferences = client
         .user_configuration()
         .inspect_err(|err| log::warn!("could not read playback preferences: {err:#}"))
@@ -104,6 +187,7 @@ fn server_info(client: &Client, item: &Item) -> ServerInfo {
     ServerInfo {
         external_subs,
         preferences,
+        streams,
     }
 }
 
@@ -140,7 +224,7 @@ fn language_args(prefs: &UserConfiguration) -> Vec<String> {
 fn mpv_args(
     command: &mut Command,
     item: &Item,
-    from_start: bool,
+    start: &Start,
     caps: &DecodeCaps,
     info: &ServerInfo,
 ) {
@@ -159,7 +243,9 @@ fn mpv_args(
         "--cursor-autohide=1000",
         "--osd-duration=2500",
         // One status line per update that we parse for the resume position.
-        &format!("--term-status-msg={STATUS_PREFIX}${{=time-pos}} ${{=pause}}"),
+        &format!(
+            "--term-status-msg={STATUS_PREFIX}${{=time-pos}} ${{=pause}} ${{=volume}} ${{=mute}}"
+        ),
     ]);
     if cfg!(target_os = "macos") {
         // Instant fullscreen on the current Space instead of the native animation.
@@ -191,8 +277,18 @@ fn mpv_args(
     } else {
         command.arg("--osd-playing-msg=${media-title}");
     }
+    // Tracks picked in a Jellyfin app that played to us override the preferences.
+    let track =
+        |kind, index: Option<i32>| index.and_then(|index| mpv_track_id(&info.streams, kind, index));
+    let audio = track("Audio", start.audio_index);
+    let subtitle = track("Subtitle", start.subtitle_index);
     if let Some(prefs) = &info.preferences {
-        command.args(language_args(prefs));
+        command.args(
+            language_args(prefs)
+                .into_iter()
+                .filter(|arg| audio.is_none() || !arg.starts_with("--alang"))
+                .filter(|arg| subtitle.is_none() || !arg.starts_with("--s")),
+        );
         if let Some(lang) = prefs.subtitle_language_preference.as_deref() {
             command.arg(format!("--script-opts-append=jellyview-sublang={lang}"));
         }
@@ -203,6 +299,8 @@ fn mpv_args(
         let _ = std::fs::remove_file(&socket);
         command.arg(format!("--input-ipc-server={}", socket.display()));
     }
+    command.args(audio.map(|id| format!("--aid={id}")));
+    command.args(subtitle.map(|id| format!("--sid={id}")));
     command.arg(format!("--hwdec={}", caps.mpv_hwdec()));
     if caps.is_raspberry_pi() {
         // Cheaper scaling so the GPU keeps up at 4K.
@@ -212,18 +310,28 @@ fn mpv_args(
         command.arg("--gpu-api=opengl");
     }
     command.arg(format!("--force-media-title={title}"));
-    let start = item.resume_position_ticks() / TICKS_PER_SECOND;
-    if !from_start && start > 0 {
-        command.arg(format!("--start={start}"));
+    let seconds = start.position(item) / TICKS_PER_SECOND;
+    if seconds > 0 {
+        command.arg(format!("--start={seconds}"));
     }
 }
 
+/// The playing item, then the queue.
+fn queue_ids(item: &Item) -> Vec<String> {
+    let mut ids = vec![item.id.clone()];
+    if let Ok(queue) = QUEUE.lock() {
+        ids.extend(queue.iter().cloned());
+    }
+    ids
+}
+
+/// Plays `item`; true when it played to the end.
 fn run(
     client: &Client,
     item: &Item,
-    from_start: bool,
+    start: &Start,
     tx: &UnboundedSender<PlayEvent>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let caps = hwdec::caps();
     let url = client.stream_url(item);
     log::info!("playing {} (direct play)", item.name);
@@ -237,7 +345,7 @@ fn run(
     let mut command = hwdec::player_command(&player);
     if is_mpv {
         let info = server_info(client, item);
-        mpv_args(&mut command, item, from_start, caps, &info);
+        mpv_args(&mut command, item, start, caps, &info);
     }
     if let Ok(extra) = std::env::var("JELLYVIEW_PLAYER_ARGS") {
         command.args(extra.split_whitespace());
@@ -258,12 +366,11 @@ fn run(
 
     let mut report = PlaybackReport {
         item_id: item.id.clone(),
-        position_ticks: if from_start {
-            0
-        } else {
-            item.resume_position_ticks()
-        },
+        position_ticks: start.position(item),
         paused: false,
+        volume: 100,
+        muted: false,
+        queue: queue_ids(item),
     };
     send_report(client, "", &report);
 
@@ -277,6 +384,7 @@ fn run(
     }
 
     let mut last_progress = Instant::now();
+    let mut ended = false;
     if let Some(stdout) = child.stdout.take() {
         let mut codec = None;
         let mut reported = false;
@@ -288,13 +396,30 @@ fn run(
                     report.position_ticks = (secs * TICKS_PER_SECOND as f64) as i64;
                 }
                 let paused = fields.next() == Some("yes");
-                // Report pause/unpause right away, otherwise every PROGRESS_INTERVAL.
-                if paused != report.paused || last_progress.elapsed() >= PROGRESS_INTERVAL {
+                let volume = fields
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .map_or(report.volume, |v| v.round() as i32);
+                let muted = fields.next() == Some("yes");
+                let queue = queue_ids(item);
+                // Report changes right away, otherwise every PROGRESS_INTERVAL.
+                let changed = paused != report.paused
+                    || volume != report.volume
+                    || muted != report.muted
+                    || queue != report.queue;
+                if changed || last_progress.elapsed() >= PROGRESS_INTERVAL {
                     report.paused = paused;
+                    report.volume = volume;
+                    report.muted = muted;
+                    report.queue = queue;
                     last_progress = Instant::now();
                     send_report(client, "/Progress", &report);
                 }
                 continue;
+            }
+            // mpv's last line says why it quit.
+            if line.starts_with("Exiting... (End of file)") {
+                ended = true;
             }
             if let Some(request) = line.split_once("JV_REQUEST ").map(|(_, r)| r) {
                 handle_request(client, item, request);
@@ -336,7 +461,7 @@ fn run(
     if !status.success() {
         log::warn!("player exited with {status}");
     }
-    Ok(())
+    Ok(ended)
 }
 
 /// Answers the controller's requests (see `subtitle search` in
@@ -466,8 +591,40 @@ fn parse_video_codec(line: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{language_args, parse_video_codec};
-    use crate::jellyfin::UserConfiguration;
+    use super::{language_args, mpv_track_id, parse_video_codec};
+    use crate::jellyfin::{MediaStream, UserConfiguration};
+
+    fn stream(kind: &str, index: i32, is_external: bool) -> MediaStream {
+        MediaStream {
+            kind: kind.into(),
+            index,
+            codec: None,
+            language: None,
+            title: None,
+            display_title: None,
+            is_external,
+            is_forced: false,
+        }
+    }
+
+    #[test]
+    fn maps_jellyfin_streams_to_mpv_tracks() {
+        // Jellyfin lists external files first; mpv adds them after the file's own.
+        let streams = [
+            stream("Subtitle", 0, true),
+            stream("Video", 1, false),
+            stream("Audio", 2, false),
+            stream("Audio", 3, false),
+            stream("Subtitle", 4, false),
+            stream("Subtitle", 5, false),
+        ];
+        let id = |kind, index| mpv_track_id(&streams, kind, index);
+        assert_eq!(id("Audio", 3).as_deref(), Some("2"));
+        assert_eq!(id("Subtitle", 4).as_deref(), Some("1"));
+        assert_eq!(id("Subtitle", 0).as_deref(), Some("3"));
+        assert_eq!(id("Subtitle", -1).as_deref(), Some("no"));
+        assert_eq!(id("Audio", 4), None);
+    }
 
     fn prefs(mode: &str) -> UserConfiguration {
         UserConfiguration {
