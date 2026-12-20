@@ -22,4 +22,5 @@ cargo run -- --fullscreen
 
 - `JELLYVIEW_PLAYER`: mpv binary (default: the installed mpv with the most hardware decoders)
 - `JELLYVIEW_PLAYER_ARGS`: extra mpv arguments
+- `JELLYVIEW_SCREENSAVER`: minutes idle before the backdrop screensaver (default 5, `0`/`off` disables)
 - `jellyview --check-hwdec`: shows which hardware decoders were found

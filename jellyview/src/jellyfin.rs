@@ -647,6 +647,23 @@ impl Client {
         )
     }
 
+    /// Random movies and shows that have background art, for the screensaver.
+    pub fn random_backdrops(&self) -> Result<Vec<Item>> {
+        self.get_items(
+            "/Items",
+            &[
+                ("userId", &self.session.user_id),
+                ("recursive", "true"),
+                ("includeItemTypes", "Movie,Series"),
+                ("imageTypes", "Backdrop"),
+                ("sortBy", "Random"),
+                ("limit", "50"),
+                ("enableImageTypes", "Backdrop,Logo"),
+                ("imageTypeLimit", "1"),
+            ],
+        )
+    }
+
     pub fn search(&self, term: &str) -> Result<Vec<Item>> {
         self.get_items(
             "/Items",

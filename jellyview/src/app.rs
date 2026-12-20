@@ -3,7 +3,8 @@
 //! Signed in, the screen is a narrow navigation rail on the left (search, home,
 //! one tile per library, the user) next to the current page. Home and detail
 //! pages show the highlighted item's backdrop behind its logo, details and the
-//! rows of cards, fading into the background.
+//! rows of cards, fading into the background. Left idle, a screensaver shows
+//! a montage of backdrops (see `screensaver`).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -33,8 +34,10 @@ use crate::text_field::{FieldEvent, TextField};
 use crate::theme::*;
 use crate::ui::{self, ButtonStyle};
 
+mod screensaver;
 mod sign_in;
 
+use screensaver::Screensaver;
 use sign_in::{LoginServer, QuickConnectState};
 
 actions!(jellyview, [Quit, Back, Refresh]);
@@ -302,6 +305,16 @@ pub struct JellyView {
     last_scroll: Option<Instant>,
     /// Display pixels per logical pixel; cards' pictures are downloaded at this size.
     scale: f32,
+
+    /// The last key, button, click or mouse movement.
+    last_input: Instant,
+    /// Idle time before the screensaver; None turns it off.
+    screensaver_after: Option<Duration>,
+    screensaver: Option<Screensaver>,
+    /// Fetching the screensaver's slides.
+    screensaver_loading: bool,
+    /// Bumped on waking up, which drops a fetch still running.
+    screensaver_generation: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -374,9 +387,15 @@ impl JellyView {
             last_mouse: None,
             last_scroll: None,
             scale: window.scale_factor(),
+            last_input: Instant::now(),
+            screensaver_after: screensaver::idle_after(),
+            screensaver: None,
+            screensaver_loading: false,
+            screensaver_generation: 0,
             _subscriptions: subscriptions,
         };
         Self::check_hardware_decoding(cx);
+        Self::watch_idle(cx);
         Self::listen_to_tv_remote(window, cx);
 
         if let Some(session) = saved {
@@ -406,6 +425,7 @@ impl JellyView {
         self.hovered = None;
         self.search_field.update(cx, |f, cx| f.clear(cx));
         self.connecting = None;
+        self.wake(cx);
         self.start_sign_in(window, cx);
         cx.notify();
     }
@@ -716,6 +736,9 @@ impl JellyView {
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wake(cx) {
+            return;
+        }
         if self.client.is_none() {
             if self.login_server.is_some() {
                 self.pick_server(window, cx);
@@ -738,6 +761,9 @@ impl JellyView {
     }
 
     fn refresh(&mut self, _: &Refresh, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wake(cx) {
+            return;
+        }
         if self.client.is_none() {
             return;
         }
@@ -973,6 +999,19 @@ impl JellyView {
         .detach();
     }
 
+    /// Checks every [`screensaver::TICK`] whether to start or advance the screensaver.
+    fn watch_idle(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(screensaver::TICK).await;
+                if this.update(cx, |this, cx| this.on_idle_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn show_toast(&mut self, message: String, is_error: bool, cx: &mut Context<Self>) {
         self.toast = Some((message.into(), is_error));
         self.toast_generation += 1;
@@ -1058,6 +1097,9 @@ impl JellyView {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         let moved = self.last_mouse.is_some_and(|last| last != event.position);
         self.last_mouse = Some(event.position);
+        if moved && self.wake(cx) {
+            return;
+        }
         if moved && self.remote_active {
             self.remote_active = false;
             self.rail_focus = None;
@@ -1067,6 +1109,9 @@ impl JellyView {
 
     fn on_remote(&mut self, key: RemoteKey, window: &mut Window, cx: &mut Context<Self>) {
         log::debug!("remote: {key:?}");
+        if self.wake(cx) {
+            return;
+        }
         if self.now_playing.is_some() {
             self.control_player(key, cx);
             return;
@@ -2408,6 +2453,20 @@ impl Render for JellyView {
             .key_context("JellyView")
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::refresh))
+            // Before anything else sees the input: it may only wake the screensaver.
+            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| {
+                if this.wake(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.wake(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                this.wake(cx);
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .size_full()
@@ -2418,6 +2477,12 @@ impl Render for JellyView {
             .map(|this| {
                 if let Some(since) = self.connecting.filter(|_| logged_in) {
                     this.child(self.render_connecting(since))
+                } else if logged_in && self.screensaver_shown() {
+                    this.child(
+                        gpui::image_cache(lru_image_cache("images", IMAGE_CACHE_ITEMS))
+                            .size_full()
+                            .child(self.render_screensaver(cx)),
+                    )
                 } else if logged_in {
                     let rail = self.render_rail(cx).into_any_element();
                     let page = self.render_page(window, cx);
