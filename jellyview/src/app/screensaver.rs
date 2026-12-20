@@ -1,7 +1,7 @@
 //! The screensaver: after a while without input, a montage of the libraries'
-//! backdrops, each crossfading into the next, with the title's logo. Any key,
-//! remote button or mouse movement brings back the page as it was, without
-//! doing anything else.
+//! backdrops, each crossfading into the next, with the title's logo, and the
+//! mouse cursor hidden. Any key, remote button or mouse movement brings back
+//! the page as it was, without doing anything else.
 //!
 //! Between fades nothing moves, so the Raspberry Pi's GPU draws nothing.
 //!
@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Context, ElementId, FontWeight, ObjectFit, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba,
+    Animation, AnimationExt as _, AnyElement, Context, ElementId, FontWeight, Keystroke, ObjectFit,
+    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba,
 };
 
 use super::{BACKDROP_FETCH, JellyView, LOGO_FETCH};
@@ -24,12 +24,17 @@ use crate::theme::*;
 const DEFAULT_MINUTES: u64 = 5;
 /// How often the idle time and the slides are checked.
 pub(super) const TICK: Duration = Duration::from_secs(1);
-/// How long each backdrop shows, and how long it takes to fade into the next.
-const SLIDE_TIME: Duration = Duration::from_secs(12);
-const FADE: Duration = Duration::from_millis(1500);
+/// How long each backdrop shows, and how long it takes to fade slowly into
+/// the next.
+const SLIDE_TIME: Duration = Duration::from_secs(5 * 60);
+const FADE: Duration = Duration::from_secs(3);
 /// A slide whose picture isn't ready by then is skipped.
 const SLIDE_PATIENCE: Duration = Duration::from_secs(20);
 const SAVER_LOGO_HEIGHT: f32 = 96.;
+/// Bound to an action that does nothing. GPUI has no call to hide the mouse
+/// cursor, but hides it until the mouse moves when a key runs an action, so
+/// the screensaver presses this key to hide it.
+pub(super) const HIDE_CURSOR_KEY: &str = "f24";
 
 /// Minutes without input before the screensaver starts, from the environment.
 pub(super) fn idle_after() -> Option<Duration> {
@@ -69,14 +74,23 @@ pub(super) struct Screensaver {
 impl JellyView {
     /// Called every [`TICK`]: starts the screensaver once idle long enough, and
     /// moves it to the next slide when it's time.
-    pub(super) fn on_idle_tick(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn on_idle_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.now_playing.is_some() {
             // Idle time starts again when playback ends.
             self.last_input = Instant::now();
             return;
         }
         if self.screensaver.is_some() {
-            return self.advance_screensaver(cx);
+            self.advance_screensaver(cx);
+            if self.screensaver_shown() && cx.is_cursor_visible() {
+                // After this update: the key's dispatch mustn't reach this view.
+                window.defer(cx, |window, cx| {
+                    if let Ok(key) = Keystroke::parse(HIDE_CURSOR_KEY) {
+                        window.dispatch_keystroke(key, cx);
+                    }
+                });
+            }
+            return;
         }
         let Some(after) = self.screensaver_after else {
             return;

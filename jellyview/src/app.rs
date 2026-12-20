@@ -40,11 +40,14 @@ mod sign_in;
 use screensaver::Screensaver;
 use sign_in::{LoginServer, QuickConnectState};
 
-actions!(jellyview, [Quit, Back, Refresh]);
+actions!(jellyview, [Quit, Back, Refresh, HideCursor]);
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
+    // Does nothing: see `screensaver::HIDE_CURSOR_KEY`.
+    cx.on_action(|_: &HideCursor, _| {});
     cx.bind_keys([
+        KeyBinding::new(screensaver::HIDE_CURSOR_KEY, HideCursor, None),
         KeyBinding::new("escape", Back, None),
         KeyBinding::new("alt-left", Back, None),
         KeyBinding::new("f5", Refresh, None),
@@ -395,7 +398,7 @@ impl JellyView {
             _subscriptions: subscriptions,
         };
         Self::check_hardware_decoding(cx);
-        Self::watch_idle(cx);
+        Self::watch_idle(window, cx);
         Self::listen_to_tv_remote(window, cx);
 
         if let Some(session) = saved {
@@ -1000,11 +1003,12 @@ impl JellyView {
     }
 
     /// Checks every [`screensaver::TICK`] whether to start or advance the screensaver.
-    fn watch_idle(cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    fn watch_idle(window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(screensaver::TICK).await;
-                if this.update(cx, |this, cx| this.on_idle_tick(cx)).is_err() {
+                let tick = this.update_in(cx, |this, window, cx| this.on_idle_tick(window, cx));
+                if tick.is_err() {
                     break;
                 }
             }
