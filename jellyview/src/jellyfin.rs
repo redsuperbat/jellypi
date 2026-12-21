@@ -886,6 +886,57 @@ impl Client {
         Ok(episodes.into_iter().find(|e| e.id != episode.id))
     }
 
+    /// Where the item's credits start, in seconds, if the server knows (its
+    /// "Outro" media segment, e.g. from the Intro Skipper plugin).
+    pub fn credits_start(&self, id: &str) -> Result<Option<f64>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Segment {
+            start_ticks: i64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Segments {
+            #[serde(default)]
+            items: Vec<Segment>,
+        }
+        let s = &self.session;
+        let segments: Segments = self
+            .agent
+            .get(format!("{}/MediaSegments/{id}", s.server))
+            .query("includeSegmentTypes", "Outro")
+            .header("Authorization", auth_header(&s.device_id, Some(&s.token)))
+            .call()?
+            .body_mut()
+            .read_json()?;
+        Ok(segments
+            .items
+            .iter()
+            .map(|segment| segment.start_ticks as f64 / TICKS_PER_SECOND as f64)
+            .reduce(f64::min))
+    }
+
+    /// Marks the item watched.
+    pub fn mark_played(&self, id: &str) -> Result<()> {
+        let s = &self.session;
+        let post = |path: String| {
+            self.agent
+                .post(format!("{}{path}", s.server))
+                .header("Authorization", auth_header(&s.device_id, Some(&s.token)))
+                .send_empty()
+        };
+        match post(format!("/UserPlayedItems/{id}?userId={}", s.user_id)) {
+            // Servers before 10.9 only know the older path.
+            Err(ureq::Error::StatusCode(404)) => {
+                post(format!("/Users/{}/PlayedItems/{id}", s.user_id))?;
+            }
+            other => {
+                other?;
+            }
+        }
+        Ok(())
+    }
+
     /// Tells the server this session can be controlled remotely: Jellyfin's
     /// apps then list it as a player to play to (see [`crate::cast`]).
     pub fn post_capabilities(&self, commands: &[&str]) -> Result<()> {

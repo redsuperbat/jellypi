@@ -1,6 +1,11 @@
-//! After something plays to the end, the next item is offered: the next one in
-//! the queue, else the series' next episode. A card in the corner counts down
-//! and then plays it; Select or Play plays it at once, Back cancels.
+//! What plays next: the next item in the queue, else the series' next episode.
+//!
+//! While something plays, the player's controller is told what comes next and
+//! where the credits start, and shows its own "Up next" card from there (see
+//! jellyview-osc.lua); taking it goes straight on to the next item. When a
+//! file plays to its end without that, a card in Jellyview's corner counts
+//! down and then plays the next item; Select or Play plays it at once, Back
+//! cancels.
 
 use std::time::{Duration, Instant};
 
@@ -81,6 +86,76 @@ impl JellyView {
             .ok();
         })
         .detach();
+    }
+
+    /// Tells the playing mpv's controller what comes next, so it can offer it
+    /// from the credits on. Called when playback starts and when the queue
+    /// changes.
+    pub(super) fn announce_up_next(&mut self, cx: &mut Context<Self>) {
+        let (Some(client), Some(np)) = (self.client.clone(), self.now_playing.as_ref()) else {
+            return;
+        };
+        if !player::has_controller() {
+            return;
+        }
+        let playing = np.item.clone();
+        let queued = self.queue.first().cloned();
+        let rx = net::run(move || {
+            let next = match queued {
+                Some(item) => Some(item),
+                None if playing.kind == "Episode" => client
+                    .next_episode(&playing)
+                    .inspect_err(|err| log::warn!("next episode: {err:#}"))
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            let credits = next.as_ref().and_then(|_| {
+                client
+                    .credits_start(&playing.id)
+                    .inspect_err(|err| log::debug!("credits segment: {err:#}"))
+                    .ok()
+                    .flatten()
+            });
+            (playing.id, next, credits)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((playing_id, next, credits)) = rx.await else {
+                return;
+            };
+            this.update(cx, |this, _| {
+                // Only for the item that still plays.
+                if this.now_playing.as_ref().map(|np| &np.item.id) != Some(&playing_id) {
+                    return;
+                }
+                if let Some(next) = &next {
+                    let (title, subtitle) = next.card_lines();
+                    player::announce_up_next(&title, subtitle.as_deref(), credits);
+                }
+                this.next_in_player = next;
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The player's card asked for the next item: plays it at once, keeping
+    /// the screen black. False when there is nothing to play.
+    pub(super) fn play_next_now(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut queue = std::mem::take(&mut self.queue);
+        let next = if queue.is_empty() {
+            self.next_in_player.take()
+        } else {
+            Some(queue.remove(0))
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        self.start_playback(next, Start::resume(), queue, window, cx);
+        if let Some(np) = &mut self.now_playing {
+            np.continuing = true;
+        }
+        true
     }
 
     fn show_up_next(&mut self, item: Item, queue: Vec<Item>, cx: &mut Context<Self>) {

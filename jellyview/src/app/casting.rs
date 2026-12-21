@@ -121,11 +121,13 @@ impl JellyView {
                         let mut queue = items;
                         queue.append(&mut this.queue);
                         this.set_queue(queue);
+                        this.announce_up_next(cx);
                     }
                     PlayMode::Last if playing => {
                         let mut queue = std::mem::take(&mut this.queue);
                         queue.extend(items);
                         this.set_queue(queue);
+                        this.announce_up_next(cx);
                     }
                     _ => {
                         let at = first_id

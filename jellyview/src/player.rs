@@ -35,12 +35,24 @@ pub enum PlayEvent {
         expected_hw: bool,
     },
     Failed(String),
-    /// The player is gone. `ended`: it played to the end of the file, rather
-    /// than being stopped.
-    Finished {
-        ended: bool,
-    },
+    /// The player is gone.
+    Finished(End),
 }
+
+/// How playback ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Stopped,
+    /// Played to the end of the file.
+    Ended,
+    /// The controller's "Up next" card asked for the next item: OK, its
+    /// countdown, or the file ending under it.
+    PlayNext,
+}
+
+/// mpv's exit code when the controller asks for the next item
+/// (`PLAY_NEXT_EXIT` in jellyview-osc.lua).
+const PLAY_NEXT_EXIT: i32 = 42;
 
 /// Where playback starts, and which tracks it starts with.
 #[derive(Clone, Debug, Default)]
@@ -91,11 +103,11 @@ pub fn spawn(client: Client, item: Item, start: Start) -> UnboundedReceiver<Play
     std::thread::Builder::new()
         .name("jellyview-player".into())
         .spawn(move || {
-            let ended = run(&client, &item, &start, &tx).unwrap_or_else(|err| {
+            let end = run(&client, &item, &start, &tx).unwrap_or_else(|err| {
                 let _ = tx.unbounded_send(PlayEvent::Failed(format!("{err:#}")));
-                false
+                End::Stopped
             });
-            let _ = tx.unbounded_send(PlayEvent::Finished { ended });
+            let _ = tx.unbounded_send(PlayEvent::Finished(end));
         })
         .expect("failed to spawn player thread");
     rx
@@ -325,13 +337,33 @@ fn queue_ids(item: &Item) -> Vec<String> {
     ids
 }
 
-/// Plays `item`; true when it played to the end.
+/// Tells the controller what plays next and when the credits start (see "up
+/// next" in jellyview-osc.lua). mpv may still be starting: tries for a while.
+pub fn announce_up_next(title: &str, subtitle: Option<&str>, credits_seconds: Option<f64>) {
+    let message = serde_json::json!({
+        "title": title,
+        "subtitle": subtitle,
+        "credits": credits_seconds,
+    })
+    .to_string();
+    drop(net::run(move || {
+        for _ in 0..40 {
+            if send_command(&["script-message", "jellyview-up-next", &message]).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        log::warn!("could not tell the controller what plays next");
+    }));
+}
+
+/// Plays `item` and says how it ended.
 fn run(
     client: &Client,
     item: &Item,
     start: &Start,
     tx: &UnboundedSender<PlayEvent>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<End> {
     let caps = hwdec::caps();
     let url = client.stream_url(item);
     log::info!("playing {} (direct play)", item.name);
@@ -385,6 +417,8 @@ fn run(
 
     let mut last_progress = Instant::now();
     let mut ended = false;
+    // The controller's "Up next" card is showing.
+    let mut card = false;
     if let Some(stdout) = child.stdout.take() {
         let mut codec = None;
         let mut reported = false;
@@ -420,6 +454,10 @@ fn run(
             // mpv's last line says why it quit.
             if line.starts_with("Exiting... (End of file)") {
                 ended = true;
+            }
+            if let Some((_, state)) = line.split_once("JV_UP_NEXT ") {
+                card = state.trim() == "on";
+                continue;
             }
             if let Some(request) = line.split_once("JV_REQUEST ").map(|(_, r)| r) {
                 handle_request(client, item, request);
@@ -458,10 +496,22 @@ fn run(
     CONTROLLER.store(false, Ordering::Relaxed);
     // Saves the resume point, or marks the item played near the end.
     client.report_playback("/Stopped", &report);
-    if !status.success() {
-        log::warn!("player exited with {status}");
-    }
-    Ok(ended)
+    let end = if status.code() == Some(PLAY_NEXT_EXIT) || (ended && card) {
+        // Moving on in the credits: count it as watched even if the server's
+        // threshold for that is later.
+        if let Err(err) = client.mark_played(&item.id) {
+            log::warn!("could not mark {} played: {err:#}", item.name);
+        }
+        End::PlayNext
+    } else if ended {
+        End::Ended
+    } else {
+        if !status.success() {
+            log::warn!("player exited with {status}");
+        }
+        End::Stopped
+    };
+    Ok(end)
 }
 
 /// Answers the controller's requests (see `subtitle search` in

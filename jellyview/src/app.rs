@@ -33,7 +33,7 @@ use crate::hwdec;
 use crate::image_cache::lru_image_cache;
 use crate::jellyfin::{self, Client, ImageRef, ImageSize, Item, TICKS_PER_SECOND};
 use crate::net;
-use crate::player::{self, PlayEvent, Start};
+use crate::player::{self, End, PlayEvent, Start};
 use crate::text_field::{FieldEvent, TextField};
 use crate::theme::*;
 use crate::ui::{self, ButtonStyle};
@@ -241,6 +241,9 @@ struct HomeRow {
 /// The item currently playing in the external player.
 struct NowPlaying {
     item: Item,
+    /// Follows the item before straight from the player: the screen stays
+    /// black between them.
+    continuing: bool,
     title: SharedString,
     decoder: Option<SharedString>,
     pid: Option<u32>,
@@ -336,6 +339,8 @@ pub struct JellyView {
     up_next_generation: usize,
     /// Plays once the player that is being stopped has quit.
     pending_play: Option<(Item, Start, Vec<Item>)>,
+    /// The next episode, as announced to the player's "Up next" card.
+    next_in_player: Option<Item>,
     /// Listens for Jellyfin's apps (see `casting`); dropped on sign-out.
     cast_listener: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -419,6 +424,7 @@ impl JellyView {
             up_next: None,
             up_next_generation: 0,
             pending_play: None,
+            next_in_player: None,
             cast_listener: None,
             _subscriptions: subscriptions,
         };
@@ -935,9 +941,11 @@ impl JellyView {
             return;
         };
         self.set_queue(queue);
+        self.next_in_player = None;
         let title = item.name.clone();
         self.now_playing = Some(NowPlaying {
             item: item.clone(),
+            continuing: false,
             title: title.clone().into(),
             decoder: None,
             pid: None,
@@ -974,6 +982,8 @@ impl JellyView {
                 if self.pending_play.is_some() {
                     // Asked to play something else while this one was starting.
                     self.stop_playback(cx);
+                } else {
+                    self.announce_up_next(cx);
                 }
             }
             PlayEvent::Decoder {
@@ -1001,10 +1011,13 @@ impl JellyView {
                 }
             }
             PlayEvent::Failed(message) => self.show_toast(message, true, cx),
-            PlayEvent::Finished { ended } => {
+            PlayEvent::Finished(end) => {
                 let finished = self.now_playing.take().map(|np| np.item);
                 if let Some((item, start, queue)) = self.pending_play.take() {
                     self.start_playback(item, start, queue, window, cx);
+                    return;
+                }
+                if end == End::PlayNext && self.play_next_now(window, cx) {
                     return;
                 }
                 // Come back to the front and pick up the new resume position.
@@ -1013,7 +1026,7 @@ impl JellyView {
                 window.focus(&self.focus_handle, cx);
                 self.reload_after_playback(window, cx);
                 match finished {
-                    Some(item) if ended => self.offer_next(item, cx),
+                    Some(item) if end != End::Stopped => self.offer_next(item, cx),
                     _ => self.clear_queue(),
                 }
             }
@@ -2471,7 +2484,29 @@ impl JellyView {
             .into_any_element()
     }
 
-    fn render_now_playing(&self, np: &NowPlaying, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_now_playing(&self, np: &NowPlaying, cx: &mut Context<Self>) -> AnyElement {
+        if np.continuing {
+            // Between two items: black like the player, with what comes.
+            return div()
+                .id("now-playing")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(rgb(0x000000))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(div().text_lg().text_color(rgb(TEXT_DIM)).child("Up next"))
+                .child(
+                    div()
+                        .text_size(px(46.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(np.title.clone()),
+                )
+                .into_any_element();
+        }
         div()
             .id("now-playing")
             .occlude()
@@ -2516,6 +2551,7 @@ impl JellyView {
                 .mt_2()
                 .on_click(cx.listener(|this, _, _, cx| this.stop_playback(cx))),
             )
+            .into_any_element()
     }
 }
 

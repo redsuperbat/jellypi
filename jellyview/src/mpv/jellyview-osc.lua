@@ -10,6 +10,8 @@
 --   * Audio and subtitle menus list the file's tracks; Back closes them. The
 --     subtitle menu can search the server's subtitle providers for more.
 --   * Back (outside a menu) and Stop end playback.
+--   * From the credits on, an "Up next" card counts down to the next item (see
+--     "up next" below); OK plays it at once, Back hides the card.
 --
 -- Jellyview sends the remote's buttons as `script-message jellyview-key <key>`
 -- (keys: up down left right select back play pause playpause stop rewind
@@ -841,6 +843,176 @@ local function press(id)
     end
 end
 
+-------------------------------------------------------------------- up next
+
+-- Jellyview sends `script-message jellyview-up-next <json>` once it knows what
+-- plays next: {"title", "subtitle", "credits"}, where credits is when
+-- Jellyfin's credits segment starts, in seconds, or null. From the credits on,
+-- a card counts down and then quits mpv with PLAY_NEXT_EXIT, which tells
+-- Jellyview to play the next item straight away. OK plays it at once; Back
+-- hides the card for the rest of the file. Without Jellyfin's segment the
+-- credits start at a chapter named like "Credits" in the second half, else
+-- UP_NEXT_FALLBACK seconds before the end. Jellyview also hears when the card
+-- comes and goes ("JV_UP_NEXT on/off"), so a file ending under it moves on too.
+
+local UP_NEXT_SECONDS = 10
+local UP_NEXT_FALLBACK = 40
+local PLAY_NEXT_EXIT = 42
+local CARD_BG = "231E1A" -- 0x1a1e23, Jellyview's HEADER_BG
+local up_next = nil
+local card = nil -- { left = seconds, focus = "play" or "cancel" }
+local card_dismissed = false
+local card_overlay = mp.create_osd_overlay("ass-events")
+
+local function credits_start()
+    if up_next.credits then
+        return up_next.credits
+    end
+    local duration = mp.get_property_number("duration")
+    if not duration or duration <= 0 then
+        return nil
+    end
+    for _, chapter in ipairs(mp.get_property_native("chapter-list") or {}) do
+        local t = (chapter.title or ""):lower()
+        local named = t:find("credit") or t:find("outro") or t:find("end titles")
+        if named and chapter.time and chapter.time > duration / 2 then
+            return chapter.time
+        end
+    end
+    if duration > 4 * UP_NEXT_FALLBACK then
+        return duration - UP_NEXT_FALLBACK
+    end
+    return nil
+end
+
+-- Like `shape` and `label`, but always opaque: the card shows without the
+-- controller.
+local function card_shape(color, a, path)
+    return string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\alpha&H%02X&\\p1}%s{\\p0}", color, a, path)
+end
+
+local function card_text(x, y, an, size, color, s, bold)
+    return string.format(
+        "{\\an%d\\pos(%s,%s)\\q2\\fs%d\\b%d\\bord0\\shad0\\1c&H%s&\\alpha&H00&%s}%s",
+        an, n(x), n(y), size, bold and 1 or 0, color, font_tag(), escape(s)
+    )
+end
+
+-- Bottom right, above the controls while they show.
+local function draw_card()
+    if not card then
+        card_overlay:remove()
+        return
+    end
+    local dims = mp.get_property_native("osd-dimensions")
+    if not dims or dims.w <= 0 or dims.h <= 0 then
+        return
+    end
+    local W = H * dims.w / dims.h
+    local cw, ch, pad = 600, 258, 72
+    local x = W - pad - cw
+    local y = (shown() and H - 400 or H - pad) - ch
+    local out = {
+        card_shape(CARD_BG, 0x18, rounded(x, y, cw, ch, 24)),
+        card_text(x + 32, y + 28, 7, 26, ACCENT, string.format("Up next in %d s", math.max(0, card.left)), true),
+        card_text(x + 32, y + 66, 7, 40, TEXT, truncate(up_next.title or "", 26), true),
+    }
+    if (up_next.subtitle or "") ~= "" then
+        out[#out + 1] = card_text(x + 32, y + 116, 7, 28, TEXT_DIM, truncate(up_next.subtitle, 38), false)
+    end
+    local function button(bx, w, id, s)
+        local on = card.focus == id
+        out[#out + 1] = card_shape(on and ACCENT or WHITE, on and 0 or 0xD8, rounded(bx, y + ch - 84, w, 56, 28))
+        out[#out + 1] = card_text(bx + w / 2, y + ch - 56, 5, 28, on and INK or TEXT, s, true)
+    end
+    button(x + 32, 210, "play", "Play now")
+    button(x + 258, 170, "cancel", "Cancel")
+    card_overlay.res_x, card_overlay.res_y = W, H
+    card_overlay.z = 10
+    card_overlay.data = table.concat(out, "\n")
+    card_overlay:update()
+end
+
+local function hide_card(dismiss)
+    card = nil
+    card_dismissed = card_dismissed or dismiss
+    mp.msg.info("JV_UP_NEXT off")
+    draw_card()
+end
+
+local function play_next()
+    mp.commandv("quit", tostring(PLAY_NEXT_EXIT))
+end
+
+-- Once a second: shows the card at the credits, counts down while playing.
+local function check_up_next()
+    if not up_next or card_dismissed then
+        return
+    end
+    local pos, at = mp.get_property_number("time-pos"), credits_start()
+    if not pos or not at then
+        return
+    end
+    if not card then
+        if pos >= at then
+            card = { left = UP_NEXT_SECONDS, focus = "play" }
+            mp.msg.info("JV_UP_NEXT on")
+            draw_card()
+        end
+        return
+    end
+    if pos < at - 1 then
+        hide_card(false) -- seeked back before the credits
+        return
+    end
+    if not (mp.get_property_bool("pause") or mp.get_property_bool("paused-for-cache")) then
+        card.left = card.left - 1
+        if card.left <= 0 then
+            play_next()
+            return
+        end
+    end
+    draw_card() -- also follows the controls showing or hiding
+end
+
+local up_next_timer = mp.add_periodic_timer(1, check_up_next)
+up_next_timer:kill()
+
+mp.register_script_message("jellyview-up-next", function(json)
+    up_next = utils.parse_json(json)
+    if up_next then
+        up_next_timer:resume()
+    else
+        up_next_timer:kill()
+        if card then
+            hide_card(false)
+        end
+    end
+end)
+
+-- Keys while the card shows; true when the card used the key.
+local function on_card_key(key)
+    if key == "left" then
+        card.focus = "play"
+    elseif key == "right" then
+        card.focus = "cancel"
+    elseif key == "select" then
+        if card.focus == "play" then
+            play_next()
+        else
+            hide_card(true)
+        end
+        return true
+    elseif key == "back" then
+        hide_card(true)
+        return true
+    else
+        return false
+    end
+    draw_card()
+    return true
+end
+
 ----------------------------------------------------------------------- keys
 
 local function on_menu_key(key)
@@ -864,6 +1036,9 @@ end
 local function on_key(key)
     if menu then
         on_menu_key(key)
+        return
+    end
+    if card and on_card_key(key) then
         return
     end
     if key == "back" or key == "stop" then
